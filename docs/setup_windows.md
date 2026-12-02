@@ -104,3 +104,9 @@ uv pip install -p .venv-ref transformers tiktoken numpy safetensors
 ```
 
 The dump script loads the weights from `weights\gpt2`, so nothing is downloaded twice.
+
+## Python tests vs Hugging Face (Day 6 onwards)
+
+`scripts\build_windows.bat` also builds the `_tinyserve` Python module for `.venv-ref` and runs
+`pytest`. To run them alone: `.venv-ref\Scripts\python -m pytest -s` (`-s` prints the per-layer
+error tables). Tests skip themselves if the module, weights or reference dumps are missing.

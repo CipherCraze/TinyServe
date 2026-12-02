@@ -115,3 +115,28 @@ TEST(Gemm, XWt_LMHeadShape) {
     CublasHandle h;
     check_x_wT(h.get(), 3, 768, 50257);  // logits = hidden · wteᵀ, V is odd
 }
+
+// FP32-output variant used by the LM head: should match the CPU result to FP32 accuracy,
+// i.e. much tighter than the FP16-output version.
+TEST(Gemm, XWt_Fp32OutLMHead) {
+    if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
+    CublasHandle h;
+    for (int M : {1, 3}) {
+        const int K = 768, N = 50257;
+        std::mt19937 rng(M + 99);
+        auto X = random_matrix((size_t)M * K, 1.f, rng);
+        auto Wt = random_matrix((size_t)N * K, 1.f / std::sqrt((float)K), rng);
+        DeviceBuffer<half> dX(to_half(X)), dW(to_half(Wt));
+        DeviceBuffer<float> dY((size_t)M * N);
+        gemm_x_wT(h.get(), dX.get(), dW.get(), dY.get(), M, K, N);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        auto got = dY.download();
+        for (int m = 0; m < M; ++m)
+            for (int n = 0; n < N; ++n) {
+                double ref = 0;
+                for (int k = 0; k < K; ++k) ref += (double)X[m * K + k] * Wt[(size_t)n * K + k];
+                ASSERT_NEAR(got[(size_t)m * N + n], ref, 1e-4 * std::fabs(ref) + 1e-4)
+                    << "M=" << M << " row " << m << " col " << n;
+            }
+    }
+}

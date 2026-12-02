@@ -15,3 +15,7 @@ void gemm_xw(cublasHandle_t h, const half* X, const half* W, half* Y, int M, int
 // Y[M, N] = X[M, K] · Wtᵀ, where Wt is stored [N, K]
 // For the LM head: logits[B, V] = hidden[B, C] · wteᵀ, with wte stored [V, C].
 void gemm_x_wT(cublasHandle_t h, const half* X, const half* Wt, half* Y, int M, int K, int N);
+
+// Same as above but writes FP32 output. Used for the LM head: logits are around -100, where FP16
+// can only represent steps of 0.0625, enough to turn a near-tie into a tie and flip greedy argmax.
+void gemm_x_wT(cublasHandle_t h, const half* X, const half* Wt, float* Y, int M, int K, int N);

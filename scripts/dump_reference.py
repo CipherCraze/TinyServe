@@ -12,6 +12,9 @@ the FP16 run) plus a .json with shape, prompt and token ids. ref/<precision>/man
 holds the first 32 greedy tokens per prompt and the top-1/top-2 logit gap at each step, used on
 Day 6 to tell real bugs from FP16 near-ties (plan §14.3).
 
+Every tensor is checked for NaN/inf, and each prompt is run twice and must give bit-identical
+logits; otherwise the script stops (a bad answer key would make every engine test meaningless).
+
 Usage:
     .venv-ref\\Scripts\\python scripts/dump_reference.py [--weights weights/gpt2] [--out ref]
 """
@@ -91,9 +94,19 @@ def dump(model: GPT2LMHeadModel, enc, out_dir: Path) -> dict:
         acts.clear()
         logits = model(torch.tensor([ids], device="cuda")).logits
         acts["logits"] = logits
+        # Self-checks: this file is the answer key for every engine test, so a corrupted dump
+        # (e.g. from an unstable GPU) must fail loudly instead of silently breaking tests.
+        snapshot = {name: t[0].float().cpu().numpy() for name, t in acts.items()}
+        for name, arr in snapshot.items():
+            if not np.isfinite(arr).all():
+                raise RuntimeError(f"p{p}_{name}: contains NaN/inf")
+        again = model(torch.tensor([ids], device="cuda")).logits[0].float().cpu().numpy()
+        if not np.array_equal(again, snapshot["logits"]):
+            diff = float(np.abs(again - snapshot["logits"]).max())
+            raise RuntimeError(f"p{p}: two identical runs gave different logits (max diff {diff})")
         meta = {"prompt": prompt, "ids": ids}
-        for name, t in acts.items():
-            save(out_dir, f"p{p}_{name}", t[0].float().cpu().numpy(), meta)
+        for name, arr in snapshot.items():
+            save(out_dir, f"p{p}_{name}", arr, meta)
 
         # Greedy continuation with HF's own KV cache, recording how close each choice was.
         gen = model.generate(

@@ -1,0 +1,71 @@
+// Python bindings for the TinyServe engine (pybind11). Built as the `_tinyserve` module.
+// Day 6: exposes GPT2Model so Python tests can compare it with Hugging Face directly.
+
+#include <pybind11/numpy.h>
+#include <pybind11/pybind11.h>
+#include <pybind11/stl.h>
+
+#include <cstring>
+
+#include "tinyserve/model.h"
+
+namespace py = pybind11;
+
+namespace {
+
+py::array_t<float> to_numpy(const std::vector<float>& v, std::vector<py::ssize_t> shape) {
+    py::array_t<float> a(shape);
+    std::memcpy(a.mutable_data(), v.data(), v.size() * sizeof(float));
+    return a;
+}
+
+}  // namespace
+
+PYBIND11_MODULE(_tinyserve, m) {
+    m.doc() = "TinyServe: GPT-2 inference engine in C++/CUDA";
+
+    py::class_<GPT2Model>(m, "GPT2Model")
+        .def(py::init<const std::string&, int>(), py::arg("weights_path"),
+             py::arg("max_tokens") = 1024,
+             "Load model.safetensors onto the GPU and preallocate all buffers.")
+        .def_property_readonly("vocab_size",
+                               [](const GPT2Model& s) { return s.config().vocab_size; })
+        .def_property_readonly("n_layer", [](const GPT2Model& s) { return s.config().n_layer; })
+        .def_property_readonly("max_tokens", &GPT2Model::max_tokens)
+        .def(
+            "forward_logits",
+            [](GPT2Model& self, const std::vector<int32_t>& ids, bool all_positions) {
+                std::vector<float> logits;
+                {
+                    py::gil_scoped_release release;  // let other Python threads run meanwhile
+                    logits = self.forward_logits(ids, all_positions);
+                }
+                const py::ssize_t V = self.config().vocab_size;
+                if (all_positions) return to_numpy(logits, {(py::ssize_t)ids.size(), V});
+                return to_numpy(logits, {V});
+            },
+            py::arg("ids"), py::arg("all_positions") = false,
+            "FP32 logits: shape [V] for the last position, or [T, V] with all_positions=True.")
+        .def(
+            "forward_debug",
+            [](GPT2Model& self, const std::vector<int32_t>& ids) {
+                std::map<std::string, std::vector<float>> acts;
+                {
+                    py::gil_scoped_release release;
+                    acts = self.forward_debug(ids);
+                }
+                py::dict out;
+                const py::ssize_t T = ids.size();
+                for (auto& [name, v] : acts) {
+                    const py::ssize_t cols = (py::ssize_t)v.size() / T;
+                    out[py::str(name)] = to_numpy(v, {T, cols});
+                }
+                return out;
+            },
+            py::arg("ids"),
+            "Activations by name (embed, ln1_0, block_0..block_11, ln_f, logits), each [T, *].")
+        .def("generate_greedy", &GPT2Model::generate_greedy, py::arg("ids"),
+             py::arg("max_new_tokens"), py::arg("stop_at_eos") = true,
+             py::call_guard<py::gil_scoped_release>(),
+             "Greedy decoding (recomputes the full prefix each step). Returns the new tokens.");
+}

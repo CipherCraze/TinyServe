@@ -109,6 +109,18 @@ Transformers.
 | Bias / bias+GELU | `csrc/kernels/bias_act.cu` | tanh-approximation GELU (`gelu_new`) |
 | QKV split | `csrc/kernels/qkv_split_cache.cu` | Adds bias, pre-scales q by 1/√D; KV-cache write comes on Day 8 |
 | Naive attention | `csrc/kernels/attention_naive.cu` | Materializes H×T×T scores; kept as the reference for the fast kernels |
+| GPT-2 model | `csrc/runtime/model.cpp` | 12 layers as in §8.2; one preallocated arena; LM head only on the last position; **FP32 logits** (FP16 steps of 0.0625 at |logit|≈100 could turn near-ties into ties) |
+| Python bindings | `csrc/bindings/pybind_module.cpp` | `GPT2Model.forward_logits / forward_debug / generate_greedy`, GIL released while the GPU works |
+
+### Accuracy (Day 6)
+
+Measured against HF FP32 on 10 prompts: cosine ≥ 0.99998 for every layer, and our max error is
+about the same as PyTorch FP16's own (ratio ≈ 0.1–4.7×, median ≈ 1). In the last block GPT-2's
+residual stream has a few very large outlier dimensions, so *any* FP16 engine, including
+PyTorch's, exceeds a 1e-2 relative-max-error bound there; the tests therefore accept
+"≤ 1e-2 OR ≤ 2× PyTorch-FP16 error" (plan §14.3, criterion 3). Greedy output matches HF FP32 on
+9/10 prompts; the exception flips at a top-2 logit gap of 0.0001. HF's own FP16 run matches its
+FP32 run on only 8/10.
 
 ## 6. Development hardware
 

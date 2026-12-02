@@ -72,10 +72,12 @@ if(TINYSERVE_BUILD_TESTS)
   gtest_discover_tests(tinyserve_tests DISCOVERY_MODE PRE_TEST)
 endif()
 
-# ---- Python module (Day 23) ----------------------------------------------
+# ---- Python module (Day 6; server on Day 23) ----------------------------------------------
 if(TINYSERVE_BUILD_PYTHON AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/csrc/bindings/pybind_module.cpp)
   find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
-  FetchContent_Declare(pybind11 GIT_REPOSITORY https://github.com/pybind/pybind11 GIT_TAG v2.12.0)
+  # v2.13+ is needed for Python 3.13 (the plan used v2.12.0).
+  FetchContent_Declare(pybind11 GIT_REPOSITORY https://github.com/pybind/pybind11 GIT_TAG v2.13.6)
+  set(PYBIND11_FINDPYTHON ON)  # reuse the Python found above instead of its legacy search
   FetchContent_MakeAvailable(pybind11)
   pybind11_add_module(_tinyserve csrc/bindings/pybind_module.cpp)
   target_link_libraries(_tinyserve PRIVATE tinyserve_core)
