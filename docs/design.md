@@ -107,7 +107,7 @@ Transformers.
 
 | Machine | GPU | Arch | Used for |
 |---|---|---|---|
-| Local laptop | RTX 3050 Laptop, 6 GB | sm_86 | Weeks 1–2 development and tests |
+| Local laptop | RTX 3050 Laptop, 6 GB, 20 SMs, ~168 GB/s (measured by `device_info`) | sm_86 | Weeks 1–2 development and tests |
 | GCP spot VM | T4, 16 GB | sm_75 | Profiling and benchmarks |
 | GCP VM | L4, 24 GB | sm_89 | Final benchmark numbers |
 

@@ -9,3 +9,13 @@
 
 // csrc/kernels/convert.cu — used by the weight loader (plan §7.3, step 3).
 void launch_f32_to_f16(const float* in, half* out, size_t n, cudaStream_t stream = 0);
+
+// csrc/kernels/embedding.cu (plan §9.1): out[t] = wte[ids[t]] + wpe[pos[t]].
+// ids, pos: device int32 [N]; wte [V, C], wpe [T_max, C], out [N, C]. C must be even.
+void launch_embedding(const int* ids, const int* pos, const half* wte, const half* wpe, half* out,
+                      int N, int C, cudaStream_t stream = 0);
+
+// csrc/kernels/layernorm.cu (plan §9.2): per-row LayerNorm, FP32 statistics. C <= 1024.
+// x, out: [rows, C]; gamma, beta: [C]. out must not alias x.
+void launch_layernorm(const half* x, const half* gamma, const half* beta, half* out, int rows,
+                      int C, float eps, cudaStream_t stream = 0);

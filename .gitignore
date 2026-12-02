@@ -22,7 +22,7 @@ ref/
 # Python
 __pycache__/
 *.pyc
-.venv/
+.venv*/
 venv/
 *.egg-info/
 .pytest_cache/
