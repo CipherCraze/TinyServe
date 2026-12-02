@@ -1,0 +1,34 @@
+# GitHub-hosted runners have no GPU (plan §19): CI compiles everything with nvcc and runs
+# only the CPU tests. GPU tests run on a GPU machine via scripts/run_gpu_tests.sh (later).
+name: ci
+on: [push, pull_request]
+
+jobs:
+  build-cuda:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.4.1-devel-ubuntu22.04   # nvcc compiles without a GPU
+    steps:
+      - uses: actions/checkout@v4
+      - run: apt-get update && apt-get install -y g++ python3-dev python3-pip git
+      # Ubuntu 22.04's apt CMake is 3.22; the project needs >= 3.24.
+      - run: pip3 install "cmake>=3.24" ninja
+      - run: cmake -B build -G Ninja -DTINYSERVE_BUILD_PYTHON=OFF && cmake --build build -j
+      # CPU-only tests. GPU tests skip themselves when no device is present.
+      - run: ./build/tinyserve_tests --gtest_filter='Safetensors*:TensorView*:Scheduler*:SlotAllocator*'
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - run: pip install -r requirements-dev.txt
+      - run: ruff check python scripts
+      # pytest exits with code 5 when no tests are collected (no Python tests until Day 6).
+      - run: pytest tests/python -m "not gpu" || [ $? -eq 5 ]
+
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: clang-format --dry-run --Werror $(git ls-files '*.cpp' '*.cu' '*.h')

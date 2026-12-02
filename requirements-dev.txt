@@ -1,0 +1,6 @@
+# Lightweight tools: weight download/inspection, tests, lint. No PyTorch needed.
+huggingface_hub
+safetensors
+numpy
+pytest
+ruff

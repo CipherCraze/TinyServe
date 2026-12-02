@@ -1,0 +1,45 @@
+# Build output
+build/
+build-*/
+out/
+*.o
+*.obj
+*.exe
+*.pdb
+*.ilk
+*.lib
+*.a
+*.so
+*.pyd
+compile_commands.json
+
+# Model weights and reference dumps (large, downloaded by scripts)
+weights/
+ref/
+*.safetensors
+*.bin
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Profiler output (summaries go in results/ as .md/.csv/.png)
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.sqlite
+
+# Editors / OS
+.vscode/
+.idea/
+.vs/
+.DS_Store
+Thumbs.db
+
+# Personal planning notes (resume bullets, interview prep): keep out of the public repo
+TinyServe_Project_Plan.md

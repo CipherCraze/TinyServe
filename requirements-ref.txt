@@ -1,0 +1,6 @@
+# Reference + baseline only (Day 3 dumps, Day 13 HF baseline). Heavy: install in a
+# Python 3.11/3.12 environment, with the CUDA build of torch from https://pytorch.org.
+-r requirements-dev.txt
+torch
+transformers
+tiktoken

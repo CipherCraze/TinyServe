@@ -1,0 +1,121 @@
+# TinyServe — Design (v0)
+
+> Status: **v0** (Day 0). Goals, non-goals, architecture and key decisions. Later versions add
+> measured numbers and the trade-offs discovered while building.
+
+## 1. What TinyServe is
+
+A hand-written C++/CUDA inference engine that runs GPT-2 (124M) with custom kernels, a KV cache,
+FlashAttention-style tiled attention and continuous batching behind a streaming HTTP API. Every
+kernel is tested against PyTorch, profiled with Nsight and benchmarked against Hugging Face
+Transformers.
+
+## 2. Goals (MVP)
+
+| # | Goal | Measurable "done" criterion |
+|---|------|------------------------------|
+| G1 | Correct GPT-2 124M inference in C++/CUDA | Per-layer hidden states match HF FP32 within tolerance. Greedy output tokens match HF for ≥32 tokens on 10 fixed prompts |
+| G2 | FP16 weights and activations, FP32 accumulation | All GEMMs use FP16 inputs with FP32 compute. Model fits in ~250 MB of weights |
+| G3 | KV cache with a separate decode path | Decoding one token costs O(context) attention, not O(context²) recompute |
+| G4 | Custom kernels | Embedding, LayerNorm (fused with residual), bias+GELU, QKV split + cache write, prefill attention (tiled, online softmax), decode attention, argmax |
+| G5 | Custom tiled matmul experiment | A GFLOPS comparison table vs cuBLAS for GPT-2's real GEMM shapes |
+| G6 | Continuous batching | Requests join and leave the running batch between decode steps. Shown with a throughput vs concurrency curve |
+| G7 | Streaming HTTP API | `POST /v1/generate` streams tokens over Server-Sent Events. `/health` and `/metrics` exist |
+| G8 | Profiling story | Nsight Systems timeline plus Nsight Compute numbers per kernel, a roofline-style table, and before/after numbers for each optimization |
+| G9 | Benchmarks | tokens/s, TTFT and p50/p99 latency vs a Hugging Face Transformers FP16 baseline, same hardware and prompts |
+| G10 | Documentation | README with results, `docs/design.md`, `docs/profiling.md`, `docs/benchmarks.md`, demo video, blog post |
+
+## 3. Non-goals
+
+- Quantization (INT8/INT4), multi-GPU and tensor parallelism
+- Models other than GPT-2
+- PagedAttention (the MVP uses fixed per-slot KV memory)
+- Training or backward passes
+- Beating vLLM or TensorRT-LLM. The comparison that matters is against HF Transformers eager mode,
+  plus a clear explanation of the remaining gap to production engines.
+
+## 4. Architecture
+
+```
+                 ┌────────────────────────────────────────────────────────┐
+  HTTP client ──►│  FastAPI server (Python, asyncio)                      │
+  (curl / UI /   │   • POST /v1/generate  (SSE stream)                    │
+   load tester)  │   • GET /health, GET /metrics (Prometheus)             │
+                 │   • tiktoken GPT-2 tokenizer (encode/decode)           │
+                 │   • per-request asyncio.Queue for streamed tokens      │
+                 └──────────────┬─────────────────────────────────────────┘
+                                │ submit(ids, params) / cancel(id)
+                                ▼  (thread-safe, GIL released in step())
+                 ┌────────────────────────────────────────────────────────┐
+                 │  Engine thread (Python thread looping engine.step())   │
+                 └──────────────┬─────────────────────────────────────────┘
+                                │ pybind11
+                                ▼
+ ┌──────────────────────────────────────────────────────────────────────────┐
+ │ C++ Engine (libtinyserve)                                                │
+ │                                                                          │
+ │  Scheduler ── waiting queue ── running set ── slot allocator ──┐         │
+ │      │                                                         │         │
+ │      ▼ builds a BatchPlan each step                            ▼         │
+ │  Model::forward(BatchPlan) ───────────────────────────► KVCache (slots)  │
+ │      │                                                                   │
+ │      ├─ embedding kernel                                                 │
+ │      ├─ 12 × [LN → GEMM(cuBLAS) → split/cache-write → attention          │
+ │      │        → GEMM → residual+LN → GEMM → bias+GELU → GEMM → residual] │
+ │      ├─ final LN (last token of each sequence only)                      │
+ │      └─ LM-head GEMM → sampler (GPU argmax / CPU top-k/top-p)            │
+ │                                                                          │
+ │  Workspace arena (preallocated activations) · Weights (FP16, device)     │
+ └──────────────────────────────────────────────────────────────────────────┘
+```
+
+### One engine step
+
+1. **Scheduler** admits waiting requests into free KV slots (prefill phase) or, otherwise,
+   decodes one token for every running sequence.
+2. **Model** runs the forward pass over a flattened ("ragged") token list, with no padding.
+3. The LM head runs **only on the last position of each sequence**.
+4. **Sampler** picks one token per sequence.
+5. **Scheduler** appends tokens, checks stop conditions (EOS, `max_tokens`, context limit,
+   cancellation) and frees finished slots.
+6. The step returns `(request_id, token_id, finished, finish_reason)` tuples to Python.
+
+## 5. Key design decisions
+
+| Decision | Choice | Reasoning | Alternative considered |
+|---|---|---|---|
+| Language split | C++/CUDA engine plus a Python server through pybind11 | Kernels need C++. Python is faster to write for HTTP, tokenizer and async code | Pure C++ with cpp-httplib |
+| GEMMs | cuBLAS (`cublasGemmEx`, FP16 in, FP32 compute) in production; custom kernel as a benchmarked experiment | cuBLAS is near-optimal; the custom kernel shows understanding | cuBLASLt with fused epilogues (stretch) |
+| Activation dtype | FP16 storage, FP32 accumulation inside kernels | Halves memory traffic | FP32 residual stream if accuracy tests fail |
+| Tokenizer | `tiktoken` (`gpt2`) in Python | Byte-level BPE in C++ is a project of its own | C++ BPE port (stretch) |
+| KV cache | Fixed slots: `max_slots × max_seq_len`, contiguous per slot | Simple, O(1) allocation | PagedAttention (stretch) |
+| Batching | Iteration-level (continuous) batching; prefill and decode as separate phases | Easy to reason about and test | Chunked prefill (stretch) |
+| Memory | One preallocated workspace arena; no `cudaMalloc` in the hot path | `cudaMalloc` is slow and synchronizing | A caching allocator |
+| Streams | Single CUDA stream | Correctness first | Overlap copies/sampling on a second stream |
+
+### Implemented so far
+
+| Component | File | Notes |
+|---|---|---|
+| Error checks, timers, warp reductions | `csrc/include/tinyserve/cuda_utils.h` | `CUDA_CHECK`, `KERNEL_CHECK` (syncs when built with `TINYSERVE_DEBUG_SYNC`) |
+| Tensor view | `csrc/include/tinyserve/tensor.h` | Non-owning pointer + dtype + shape |
+| Workspace arena | `csrc/runtime/arena.cpp` | Bump allocator, 256-byte aligned |
+| Safetensors reader | `csrc/runtime/safetensors.cpp` | Validates offsets and shape/size consistency |
+| Weight loader | `csrc/runtime/weights.cpp` | F32 file → pinned host → GPU → FP16 kernel, one contiguous device allocation, checks every name and shape |
+
+## 6. Development hardware
+
+| Machine | GPU | Arch | Used for |
+|---|---|---|---|
+| Local laptop | RTX 3050 Laptop, 6 GB | sm_86 | Weeks 1–2 development and tests |
+| GCP spot VM | T4, 16 GB | sm_75 | Profiling and benchmarks |
+| GCP VM | L4, 24 GB | sm_89 | Final benchmark numbers |
+
+6 GB is enough for the weights (~249 MB) plus a reduced KV cache (e.g. 16 slots × 1024 tokens
+≈ 0.6 GB). Published numbers come from the T4/L4, not the laptop.
+
+## 7. Key numbers (GPT-2 small)
+
+- FP16 weights: ~124.4M × 2 bytes ≈ **249 MB**
+- KV cache per token: 2 × 12 × 768 × 2 bytes = **36 KB**; one 1024-token sequence ≈ **36 MB**
+- Decode at batch 1 is **memory-bound**: each token reads all ~249 MB of weights.
