@@ -102,6 +102,13 @@ Transformers.
 | Workspace arena | `csrc/runtime/arena.cpp` | Bump allocator, 256-byte aligned |
 | Safetensors reader | `csrc/runtime/safetensors.cpp` | Validates offsets and shape/size consistency |
 | Weight loader | `csrc/runtime/weights.cpp` | F32 file → pinned host → GPU → FP16 kernel, one contiguous device allocation, checks every name and shape |
+| Reference dumps | `scripts/dump_reference.py`, `csrc/runtime/ref_dump.cpp` | HF activations per layer (FP32 + FP16), greedy tokens, cosine / rel-max comparison |
+| Embedding | `csrc/kernels/embedding.cu` | `wte[id] + wpe[pos]`, `half2` vectorized |
+| LayerNorm (+ fused residual/bias) | `csrc/kernels/layernorm.cu` | One warp per row, values kept in registers, two-pass FP32 statistics |
+| GEMM | `csrc/runtime/gemm.cpp` | Row-major wrappers over `cublasGemmEx` (FP16 in, FP32 compute) |
+| Bias / bias+GELU | `csrc/kernels/bias_act.cu` | tanh-approximation GELU (`gelu_new`) |
+| QKV split | `csrc/kernels/qkv_split_cache.cu` | Adds bias, pre-scales q by 1/√D; KV-cache write comes on Day 8 |
+| Naive attention | `csrc/kernels/attention_naive.cu` | Materializes H×T×T scores; kept as the reference for the fast kernels |
 
 ## 6. Development hardware
 

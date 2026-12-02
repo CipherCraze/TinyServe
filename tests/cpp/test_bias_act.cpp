@@ -25,7 +25,7 @@ struct Data {
     std::vector<float> x, b;
 };
 
-Data random_data(int rows, int C, float x_scale, unsigned seed) {
+Data make_random_data(int rows, int C, float x_scale, unsigned seed) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.f, 1.f);
     Data d{std::vector<float>((size_t)rows * C), std::vector<float>(C)};
@@ -42,7 +42,7 @@ TEST(BiasAct, BiasAddMatchesCpu) {
     if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
     for (int rows : {1, 5, 64})
         for (int C : {2, 6, 768, 3072}) {
-            Data d = random_data(rows, C, 2.f, rows * 31 + C);
+            Data d = make_random_data(rows, C, 2.f, rows * 31 + C);
             DeviceBuffer<half> dx(to_half(d.x)), db(to_half(d.b));
             launch_bias_add(dx.get(), db.get(), rows, C);
             CUDA_CHECK(cudaDeviceSynchronize());
@@ -59,7 +59,7 @@ TEST(BiasAct, BiasGeluMatchesCpu) {
     if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
     for (int rows : {1, 5, 64})
         for (int C : {2, 6, 768, 3072}) {
-            Data d = random_data(rows, C, 3.f, rows * 17 + C);
+            Data d = make_random_data(rows, C, 3.f, rows * 17 + C);
             DeviceBuffer<half> dx(to_half(d.x)), db(to_half(d.b));
             launch_bias_gelu(dx.get(), db.get(), rows, C);
             CUDA_CHECK(cudaDeviceSynchronize());

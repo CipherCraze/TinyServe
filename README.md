@@ -3,8 +3,10 @@
 TinyServe runs GPT-2 (124M) with hand-written CUDA kernels, a KV cache,
 FlashAttention-style tiled attention, and continuous batching behind a streaming HTTP API.
 
-> **Status: Week 1 in progress.** Build system, core runtime (tensor view, device arena) and the
-> safetensors weight loader are in place. No inference yet. Results below will be filled in with
+> **Status: Week 1, Day 5 of 28.** Weights load onto the GPU, and the embedding, LayerNorm,
+> GEMM (cuBLAS), bias/GELU, fused residual+LayerNorm, QKV split and naive attention kernels are
+> written and tested. A full GPT-2 layer built from them matches Hugging Face on 10 prompts.
+> Next: the full 12-layer forward pass and text generation. Results below will be filled in with
 > real measurements.
 
 **Highlights** (NVIDIA T4, FP16): *to be measured*
