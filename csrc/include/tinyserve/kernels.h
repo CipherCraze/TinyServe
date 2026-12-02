@@ -19,3 +19,14 @@ void launch_embedding(const int* ids, const int* pos, const half* wte, const hal
 // x, out: [rows, C]; gamma, beta: [C]. out must not alias x.
 void launch_layernorm(const half* x, const half* gamma, const half* beta, half* out, int rows,
                       int C, float eps, cudaStream_t stream = 0);
+
+// csrc/kernels/layernorm.cu (plan §9.2), fused:
+//   x_inout = x_inout + delta + bias  (in place);  ln_out = LayerNorm(x_inout; gamma, beta)
+// x_inout, delta, ln_out: [rows, C]; bias, gamma, beta: [C]. C <= 1024. No aliasing.
+void launch_residual_bias_layernorm(half* x_inout, const half* delta, const half* bias,
+                                    const half* gamma, const half* beta, half* ln_out, int rows,
+                                    int C, float eps, cudaStream_t stream = 0);
+
+// csrc/kernels/bias_act.cu (plan §9.3). x: [rows, C] updated in place; b: [C]. C must be even.
+void launch_bias_add(half* x, const half* b, int rows, int C, cudaStream_t stream = 0);
+void launch_bias_gelu(half* x, const half* b, int rows, int C, cudaStream_t stream = 0);

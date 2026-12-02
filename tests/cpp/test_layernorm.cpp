@@ -115,3 +115,43 @@ TEST(LayerNorm, MatchesHuggingFaceLayer0) {
     }
     free_gpt2_weights(w);
 }
+
+// Day 4: fused residual + bias + LayerNorm. Checks BOTH outputs: the updated residual stream
+// (x_inout) and the normalized values (ln_out).
+TEST(LayerNorm, ResidualBiasMatchesCpu) {
+    if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
+    for (int rows : {1, 7, 9, 64})
+        for (int C : {64, 768, 1000}) {
+            std::mt19937 rng(rows * 131 + C);
+            std::normal_distribution<float> nd(0.f, 1.f);
+            std::vector<float> x((size_t)rows * C), d(x.size()), bias(C), g(C), b(C);
+            for (auto& v : x) v = 4.f * nd(rng);
+            for (auto& v : d) v = nd(rng);
+            for (auto& v : bias) v = 0.2f * nd(rng);
+            for (auto& v : g) v = 1.f + 0.5f * nd(rng);
+            for (auto& v : b) v = 0.1f * nd(rng);
+            for (auto* vec : {&x, &d, &bias, &g, &b}) *vec = round_to_half(*vec);
+
+            // CPU reference, mirroring the kernel: the sum is computed in FP32, stored as FP16,
+            // and the LayerNorm statistics use the (unrounded) FP32 sum.
+            std::vector<float> sum(x.size());
+            for (size_t i = 0; i < x.size(); ++i) sum[i] = x[i] + d[i] + bias[i % C];
+            auto x_ref = round_to_half(sum);
+            auto ln_ref = layernorm_cpu(sum, g, b, rows, C, 1e-5f);
+
+            DeviceBuffer<half> dx(to_half(x)), dd(to_half(d)), dbias(to_half(bias)), dg(to_half(g)),
+                db(to_half(b)), dln(x.size());
+            launch_residual_bias_layernorm(dx.get(), dd.get(), dbias.get(), dg.get(), db.get(),
+                                           dln.get(), rows, C, 1e-5f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            auto x_got = to_float(dx.download());
+            auto ln_got = to_float(dln.download());
+            for (size_t i = 0; i < x.size(); ++i) {
+                ASSERT_EQ(x_got[i], x_ref[i])
+                    << "residual rows=" << rows << " C=" << C << " i=" << i;
+                ASSERT_NEAR(ln_got[i], ln_ref[i], 2e-3f * std::fabs(ln_ref[i]) + 2e-3f)
+                    << "ln rows=" << rows << " C=" << C << " i=" << i;
+            }
+        }
+}

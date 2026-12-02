@@ -72,6 +72,25 @@ The weights test needs `weights\gpt2\model.safetensors`. Get it with
 `python scripts\download_weights.py`, then cross-check with `python scripts\inspect_weights.py`.
 Its sample values should match the ones the C++ test prints.
 
+## ⚠️ Known problem: rare wrong GPU results / GPU resets (TDR)
+
+On 2026-12-03 the GEMM tests failed intermittently: a few runs returned wrong values (once
+off by 0.18, once garbage/`inf`), and Windows logged two **TDR** events (the display driver
+decided the GPU hung and reset it; `nvlddmkm` event ID 153/14 in Event Viewer → System).
+Afterwards, 15 consecutive full test runs and a 90-second GEMM + memory stability run were
+100% clean, so the cause was not our code. Likely suspects, in order:
+
+1. **`compute-sanitizer` / Nsight Compute.** They slow kernels down a lot; on a laptop GPU that
+   also drives the display, Windows resets the GPU if one kernel takes longer than 2 seconds.
+   Fix (admin, then reboot): set `HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers`
+   → DWORD `TdrDelay` = `60`. NVIDIA recommends this for debugging/profiling on Windows.
+2. **GPU overclock / performance mode.** In Lenovo Vantage, keep "GPU Overclock" **off** while
+   benchmarking and testing, and stay on AC power.
+3. **Driver.** If problems come back, update the NVIDIA driver.
+
+When a result looks impossible, rerun the tests a few times and check Event Viewer for
+`nvlddmkm` events before debugging the code.
+
 ## Python for PyTorch (Day 3 onwards)
 
 The system default Python is 3.15, which PyTorch may not support yet, so the reference dumps use
