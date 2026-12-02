@@ -7,7 +7,7 @@ plan; see [design.md](design.md) for the architecture and decisions.
 ## Milestones
 
 > **Overall (updated 2026-12-03):** Days 0–7 done (except the GCP quota request + background reading). **Milestone 1 reached: GPT-2 runs end-to-end and matches HF.** On schedule.
-> 30/30 C++ tests + 14/14 Python tests pass. Tag `milestone-1-correct` pending. **Next: Day 8** — KV cache (`KVCache`, `SlotAllocator`, cache-writing QKV split).
+> 30/30 C++ tests + 14/14 Python tests pass; CI green; **Week 1 complete**, tagged `milestone-1-correct`. **Next: Day 8** — KV cache (`KVCache`, `SlotAllocator`, cache-writing QKV split).
 
 | Milestone | Target day | Status |
 |---|---|---|
@@ -88,10 +88,10 @@ Days 7, 14, 21 and 28 are buffer/write-up days.
 > Found + fixed: the first reference dump was corrupted (NaN, garbage logits) by the unstable-GPU episode → `dump_reference.py` now refuses NaN/inf and requires two identical runs.
 
 **Day 7: Buffer + documentation**
-> **Status (2026-12-03):** 🟡 cleanup + `docs/kernels.md` done; 30/30 C++ + 14/14 Python tests pass; only the tag is left.
+> **Status (2026-12-03):** ✅ done — cleanup + `docs/kernels.md`; 30/30 C++ + 14/14 Python tests pass; tagged `milestone-1-correct` (999e15b), CI green.
 - [x] Fix anything left over. Clean up the code and add comments. *(weight loader no longer leaks GPU memory if loading fails; tests share one helper header; CI runs the CPU-only `*Rejects*` tests too and uses current GitHub actions; checked that every GPU test skips cleanly without a GPU)*
 - [x] `docs/kernels.md` v0 (what each kernel does, launch config, layout). *(+ bytes moved, tests, where each runs in the forward pass: ≥ 135 launches per pass)*
-- [ ] First commit tagged `milestone-1-correct`. *(ready: tag after committing Day 7)*
+- [x] First commit tagged `milestone-1-correct`. *(tag on 999e15b, pushed; CI green)*
 
 ### Week 2: KV cache, decode path, fused kernels, first profiling
 
