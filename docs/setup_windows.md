@@ -11,9 +11,10 @@ You need four things. Two are already installed on this machine.
 
 ## 1. Install the CUDA Toolkit (one time, ~3 GB)
 
-1. Download the latest **CUDA Toolkit 13.x for Windows x86_64** from
-   https://developer.nvidia.com/cuda-downloads (choose the "exe (local)" installer).
-   Your driver supports up to 13.2, so pick 13.2 or lower.
+1. Download **CUDA Toolkit 13.2 Update 2 (13.2.2)** from the archive:
+   https://developer.nvidia.com/cuda-toolkit-archive → 13.2.2 → Windows → x86_64 → 11 →
+   exe (local). The driver on this machine supports up to CUDA 13.2, so newer toolkits
+   (13.3, 13.4) would need a driver update. 13.2 officially supports Visual Studio 2026.
 2. Run it and choose **Express** install. It also installs Nsight Systems and Nsight Compute.
 3. Open a **new** terminal and check: `nvcc --version`.
 
