@@ -1,6 +1,8 @@
 # Reference + baseline only (Day 3 dumps, Day 13 HF baseline). Heavy: install in a
-# Python 3.11/3.12 environment, with the CUDA build of torch from https://pytorch.org.
+# separate environment (here: .venv-ref, Python 3.13) with the CUDA build of torch from
+# https://pytorch.org, e.g. --index-url https://download.pytorch.org/whl/cu130.
 -r requirements-dev.txt
 torch
+pytest
 transformers
 tiktoken

@@ -6,27 +6,21 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
-#include "tinyserve/cuda_utils.h"
+#include "test_utils.h"
 #include "tinyserve/safetensors.h"
 #include "tinyserve/weights.h"
 
+using namespace testutil;
+
 namespace {
-
-std::string weights_path() {
-    if (const char* p = std::getenv("TINYSERVE_WEIGHTS")) return p;
-    return std::string(TINYSERVE_SOURCE_DIR) + "/weights/gpt2/model.safetensors";
-}
-
-bool has_gpu() {
-    int n = 0;
-    return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
-}
 
 // Reads one FP32 value straight from the file (the "ground truth").
 float file_value(const SafetensorsFile& f, const std::string& name, size_t index) {
@@ -49,7 +43,7 @@ float device_value(const half* p, size_t index) {
 TEST(Weights, LoadsGPT2AndMatchesFile) {
     if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
     const std::string path = weights_path();
-    if (!std::filesystem::exists(path))
+    if (!exists(path))
         GTEST_SKIP() << "weights not found at " << path << " (run scripts/download_weights.py)";
 
     GPT2Config cfg;
@@ -82,4 +76,26 @@ TEST(Weights, LoadsGPT2AndMatchesFile) {
     }
     free_gpt2_weights(w);
     EXPECT_EQ(w.device_buffer, nullptr);
+}
+
+// A valid safetensors file that is not GPT-2 must be rejected with a clear error, before any
+// GPU memory is allocated (so this runs without a GPU, e.g. in CI).
+TEST(Weights, RejectsNonGPT2File) {
+    const std::string header =
+        R"({"wte.weight":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}})";
+    auto path = (std::filesystem::temp_directory_path() / "not_gpt2.safetensors").string();
+    {
+        std::ofstream f(path, std::ios::binary);
+        uint64_t n = header.size();
+        for (int i = 0; i < 8; ++i) f.put(static_cast<char>((n >> (8 * i)) & 0xff));
+        f << header << std::string(16, '\0');
+    }
+    try {
+        load_gpt2_weights(path);
+        FAIL() << "expected an exception";
+    } catch (const std::runtime_error& e) {
+        // wte has the wrong shape, so that is reported first.
+        EXPECT_NE(std::string(e.what()).find("wte.weight"), std::string::npos) << e.what();
+    }
+    std::filesystem::remove(path);
 }

@@ -34,8 +34,9 @@ Windows: see [docs/setup_windows.md](docs/setup_windows.md).
 
 ## How it works
 
+- Progress, day by day → [docs/progress.md](docs/progress.md)
 - Design decisions → [docs/design.md](docs/design.md)
-- Kernels → docs/kernels.md *(Day 7)*
+- Kernels → [docs/kernels.md](docs/kernels.md)
 - Profiling → docs/profiling.md *(Day 12)*
 
 ## Limitations & what production engines do differently

@@ -98,32 +98,42 @@ GPT2Weights load_gpt2_weights(const std::string& path, const GPT2Config& cfg) {
             throw std::runtime_error("weights: unexpected tensor " + kv.first);
 
     // ---- 3. One contiguous FP16 allocation + reusable FP32 staging buffers ---
-    CUDA_CHECK(cudaMalloc(&w.device_buffer, total_bytes));
-    w.device_bytes = total_bytes;
-    float* d_staging = nullptr;  // FP32 copy of one tensor on the GPU
-    float* h_staging = nullptr;  // pinned host buffer: faster host->device copies
-    CUDA_CHECK(cudaMalloc(&d_staging, max_numel * sizeof(float)));
-    CUDA_CHECK(cudaMallocHost(&h_staging, max_numel * sizeof(float)));
+    // A small guard frees everything if reading or converting throws halfway (e.g. a truncated
+    // file), so a failed load doesn't leak ~250 MB of GPU memory.
+    struct Staging {
+        float* d = nullptr;  // FP32 copy of one tensor on the GPU
+        float* h = nullptr;  // pinned host buffer: faster host->device copies
+        void* weights = nullptr;
+        ~Staging() {
+            if (d) cudaFree(d);
+            if (h) cudaFreeHost(h);
+            if (weights) cudaFree(weights);  // only still set if we never reached `return`
+        }
+    } st;
+    CUDA_CHECK(cudaMalloc(&st.weights, total_bytes));
+    CUDA_CHECK(cudaMalloc(&st.d, max_numel * sizeof(float)));
+    CUDA_CHECK(cudaMallocHost(&st.h, max_numel * sizeof(float)));
 
     // ---- 4. For each tensor: file -> host -> GPU (F32) -> convert -> FP16 ----
-    char* cursor = static_cast<char*>(w.device_buffer);
+    char* cursor = static_cast<char*>(st.weights);
     for (size_t i = 0; i < slots.size(); ++i) {
         const SafetensorEntry& e = *entries[i];
         const size_t n = static_cast<size_t>(e.numel());
-        file.read_raw(e, h_staging);
-        // cudaMemcpy is synchronous, so h_staging is free to reuse once it returns; the
-        // conversion kernel runs on the same (default) stream, so the next copy into
-        // d_staging waits for it.
-        CUDA_CHECK(cudaMemcpy(d_staging, h_staging, n * sizeof(float), cudaMemcpyHostToDevice));
+        file.read_raw(e, st.h);
+        // cudaMemcpy is synchronous, so the host buffer is free to reuse once it returns; the
+        // conversion kernel runs on the same (default) stream, so the next copy into the
+        // device staging buffer waits for it.
+        CUDA_CHECK(cudaMemcpy(st.d, st.h, n * sizeof(float), cudaMemcpyHostToDevice));
         half* dst = reinterpret_cast<half*>(cursor);
-        launch_f32_to_f16(d_staging, dst, n);
+        launch_f32_to_f16(st.d, dst, n);
         *slots[i].dst = dst;
         cursor += (n * sizeof(half) + 255) / 256 * 256;
         w.total_params += n;
     }
     CUDA_CHECK(cudaDeviceSynchronize());
-    CUDA_CHECK(cudaFree(d_staging));
-    CUDA_CHECK(cudaFreeHost(h_staging));
+    w.device_buffer = st.weights;  // success: ownership moves to the returned struct
+    w.device_bytes = total_bytes;
+    st.weights = nullptr;
     return w;
 }
 
