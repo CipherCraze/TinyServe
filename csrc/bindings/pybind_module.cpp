@@ -1,5 +1,6 @@
 // Python bindings for the TinyServe engine (pybind11). Built as the `_tinyserve` module.
 // Day 6: exposes GPT2Model so Python tests can compare it with Hugging Face directly.
+// Day 8: KV-cache slots (num_slots, forward_cached).
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -25,13 +26,18 @@ PYBIND11_MODULE(_tinyserve, m) {
     m.doc() = "TinyServe: GPT-2 inference engine in C++/CUDA";
 
     py::class_<GPT2Model>(m, "GPT2Model")
-        .def(py::init<const std::string&, int>(), py::arg("weights_path"),
-             py::arg("max_tokens") = 1024,
-             "Load model.safetensors onto the GPU and preallocate all buffers.")
+        .def(py::init<const std::string&, int, int>(), py::arg("weights_path"),
+             py::arg("max_tokens") = 1024, py::arg("num_slots") = 8,
+             "Load model.safetensors onto the GPU and preallocate all buffers, including a KV "
+             "cache of num_slots sequences x max_tokens positions.")
         .def_property_readonly("vocab_size",
                                [](const GPT2Model& s) { return s.config().vocab_size; })
         .def_property_readonly("n_layer", [](const GPT2Model& s) { return s.config().n_layer; })
         .def_property_readonly("max_tokens", &GPT2Model::max_tokens)
+        .def_property_readonly("num_slots",
+                               [](const GPT2Model& s) { return s.kv_cache().num_slots(); })
+        .def_property_readonly("kv_cache_bytes",
+                               [](const GPT2Model& s) { return s.kv_cache().bytes(); })
         .def(
             "forward_logits",
             [](GPT2Model& self, const std::vector<int32_t>& ids, bool all_positions) {
@@ -46,6 +52,22 @@ PYBIND11_MODULE(_tinyserve, m) {
             },
             py::arg("ids"), py::arg("all_positions") = false,
             "FP32 logits: shape [V] for the last position, or [T, V] with all_positions=True.")
+        .def(
+            "forward_cached",
+            [](GPT2Model& self, int slot, int start_pos, const std::vector<int32_t>& ids,
+               bool all_positions) {
+                std::vector<float> logits;
+                {
+                    py::gil_scoped_release release;
+                    logits = self.forward_cached(slot, start_pos, ids, all_positions);
+                }
+                const py::ssize_t V = self.config().vocab_size;
+                if (all_positions) return to_numpy(logits, {(py::ssize_t)ids.size(), V});
+                return to_numpy(logits, {V});
+            },
+            py::arg("slot"), py::arg("start_pos"), py::arg("ids"), py::arg("all_positions") = false,
+            "Run ids at positions start_pos.. of KV-cache `slot`, reusing the keys/values earlier "
+            "calls stored there for positions < start_pos. Logits as in forward_logits.")
         .def(
             "forward_debug",
             [](GPT2Model& self, const std::vector<int32_t>& ids) {

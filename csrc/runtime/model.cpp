@@ -27,16 +27,26 @@ std::vector<float> download_float(const float* p, size_t n) {
 
 }  // namespace
 
-GPT2Model::GPT2Model(const std::string& weights_path, int max_tokens)
-    : max_tokens_(max_tokens), w_(load_gpt2_weights(weights_path, cfg_)) {
+GPT2Model::GPT2Model(const std::string& weights_path, int max_tokens, int num_slots)
+    : max_tokens_(max_tokens) {
     if (max_tokens < 1 || max_tokens > cfg_.max_seq)
         throw std::invalid_argument("GPT2Model: max_tokens must be in [1, 1024]");
+    if (num_slots < 1) throw std::invalid_argument("GPT2Model: num_slots must be >= 1");
+    w_ = load_gpt2_weights(weights_path, cfg_);
+    try {
+        // The KV cache holds max_tokens positions per slot (plan §10.1).
+        kv_ = std::make_unique<KVCache>(cfg_.n_layer, num_slots, cfg_.n_head, max_tokens,
+                                        cfg_.head_dim);
+    } catch (...) {
+        free_gpt2_weights(w_);  // the destructor won't run if the constructor throws
+        throw;
+    }
     CUBLAS_CHECK(cublasCreate(&cublas_));
 
     const size_t N = max_tokens, C = cfg_.n_embd, F = cfg_.mlp_hidden, H = cfg_.n_head,
                  V = cfg_.vocab_size;
-    const size_t bytes = 2 * N * sizeof(int)          // ids, pos
-                         + 7 * N * C * sizeof(half)   // x, ln, q, k, v, att, proj
+    const size_t bytes = 3 * N * sizeof(int)          // ids, pos, slot
+                         + 5 * N * C * sizeof(half)   // x, ln, q, att, proj
                          + N * 3 * C * sizeof(half)   // qkv
                          + N * F * sizeof(half)       // fc
                          + H * N * N * sizeof(float)  // naive attention scores
@@ -46,12 +56,11 @@ GPT2Model::GPT2Model(const std::string& weights_path, int max_tokens)
     auto halfs = [&](size_t n) { return static_cast<half*>(arena_->alloc(n * sizeof(half))); };
     ids_ = static_cast<int*>(arena_->alloc(N * sizeof(int)));
     pos_ = static_cast<int*>(arena_->alloc(N * sizeof(int)));
+    slot_ = static_cast<int*>(arena_->alloc(N * sizeof(int)));
     x_ = halfs(N * C);
     ln_ = halfs(N * C);
     qkv_ = halfs(N * 3 * C);
     q_ = halfs(N * C);
-    k_ = halfs(N * C);
-    v_ = halfs(N * C);
     att_ = halfs(N * C);
     proj_ = halfs(N * C);
     fc_ = halfs(N * F);
@@ -64,11 +73,17 @@ GPT2Model::~GPT2Model() {
     free_gpt2_weights(w_);
 }
 
-// The forward pass of plan §8.2, for one sequence of T tokens.
-void GPT2Model::run(const std::vector<int32_t>& ids, bool all_logits, Capture* capture) {
+// The forward pass of plan §8.2, for T new tokens of one sequence at positions
+// start_pos .. start_pos+T-1, stored in KV-cache `slot`.
+void GPT2Model::run(int slot, int start_pos, const std::vector<int32_t>& ids, bool all_logits,
+                    Capture* capture) {
     const int T = static_cast<int>(ids.size());
-    if (T < 1 || T > max_tokens_)
-        throw std::invalid_argument("GPT2Model: sequence length must be in [1, max_tokens]");
+    if (slot < 0 || slot >= kv_->num_slots())
+        throw std::invalid_argument("GPT2Model: slot out of range");
+    if (start_pos < 0) throw std::invalid_argument("GPT2Model: start_pos must be >= 0");
+    if (T < 1 || start_pos + T > max_tokens_)
+        throw std::invalid_argument(
+            "GPT2Model: need 1 <= new tokens and start_pos + new tokens <= max_tokens");
     for (int32_t id : ids)
         if (id < 0 || id >= cfg_.vocab_size) throw std::invalid_argument("GPT2Model: bad token id");
     const int C = cfg_.n_embd, H = cfg_.n_head, D = cfg_.head_dim, F = cfg_.mlp_hidden,
@@ -78,10 +93,12 @@ void GPT2Model::run(const std::vector<int32_t>& ids, bool all_logits, Capture* c
         if (capture) (*capture)[name] = download_half(p, n);
     };
 
-    std::vector<int32_t> pos(T);
-    std::iota(pos.begin(), pos.end(), 0);
+    // Per-token metadata: absolute position (for wpe and the cache) and cache slot.
+    std::vector<int32_t> pos(T), slots(T, slot);
+    std::iota(pos.begin(), pos.end(), start_pos);
     CUDA_CHECK(cudaMemcpy(ids_, ids.data(), T * sizeof(int), cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(pos_, pos.data(), T * sizeof(int), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(slot_, slots.data(), T * sizeof(int), cudaMemcpyHostToDevice));
 
     launch_embedding(ids_, pos_, w_.wte, w_.wpe, x_, T, C);
     keep("embed", x_, (size_t)T * C);
@@ -92,8 +109,12 @@ void GPT2Model::run(const std::vector<int32_t>& ids, bool all_logits, Capture* c
         const LayerWeights& L = w_.layers[l];
         // Attention half: ln_ already holds LN1(x) for this layer.
         gemm_xw(cublas_, ln_, L.w_qkv, qkv_, T, C, 3 * C);
-        launch_split_qkv(qkv_, L.b_qkv, q_, k_, v_, T, H, D, q_scale);
-        launch_attention_naive(q_, k_, v_, att_, scores_, T, H, D);
+        // k and v go into the cache first; attention then reads ALL of this slot's keys and
+        // values (earlier calls' and this one's) from there.
+        launch_split_qkv_cache(qkv_, L.b_qkv, q_, kv_->k(l), kv_->v(l), slot_, pos_, T, H, D,
+                               kv_->max_seq(), q_scale);
+        launch_attention_naive_cache(q_, kv_->k(l), kv_->v(l), att_, scores_, slot, start_pos, T, H,
+                                     D, kv_->max_seq());
         gemm_xw(cublas_, att_, L.w_attn_proj, proj_, T, C, C);
         // x += proj + b;  ln_ = LN2(x)
         launch_residual_bias_layernorm(x_, proj_, L.b_attn_proj, L.ln2_g, L.ln2_b, ln_, T, C, eps);
@@ -121,7 +142,12 @@ void GPT2Model::run(const std::vector<int32_t>& ids, bool all_logits, Capture* c
 }
 
 std::vector<float> GPT2Model::forward_logits(const std::vector<int32_t>& ids, bool all_positions) {
-    run(ids, all_positions, nullptr);
+    return forward_cached(/*slot=*/0, /*start_pos=*/0, ids, all_positions);
+}
+
+std::vector<float> GPT2Model::forward_cached(int slot, int start_pos,
+                                             const std::vector<int32_t>& ids, bool all_positions) {
+    run(slot, start_pos, ids, all_positions, nullptr);
     const size_t rows = all_positions ? ids.size() : 1;
     return download_float(logits_, rows * cfg_.vocab_size);
 }
@@ -129,7 +155,7 @@ std::vector<float> GPT2Model::forward_logits(const std::vector<int32_t>& ids, bo
 std::map<std::string, std::vector<float>> GPT2Model::forward_debug(
     const std::vector<int32_t>& ids) {
     Capture capture;
-    run(ids, /*all_logits=*/true, &capture);
+    run(/*slot=*/0, /*start_pos=*/0, ids, /*all_logits=*/true, &capture);
     capture["logits"] = download_float(logits_, ids.size() * cfg_.vocab_size);
     return capture;
 }

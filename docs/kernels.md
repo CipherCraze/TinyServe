@@ -1,8 +1,9 @@
 # TinyServe — Kernels (v0)
 
-> Status: **v0** (Day 7). Every kernel in the engine today: what it computes, how it is launched,
-> the memory layout it expects, and how it is tested. Later versions add the KV-cache, decode and
-> FlashAttention-style kernels plus measured bandwidth (Day 10) and roofline numbers (Day 19).
+> Status: **v0** (Day 7), updated Day 8 (KV cache). Every kernel in the engine today: what it
+> computes, how it is launched, the memory layout it expects, and how it is tested. Later versions
+> add the decode and FlashAttention-style kernels plus measured bandwidth (Day 10) and roofline
+> numbers (Day 19).
 
 ## Conventions
 
@@ -25,7 +26,8 @@
 ```
 embedding ─► layernorm(ln_1 of layer 0)
 for each of the 12 layers:
-    GEMM qkv ─► split_qkv ─► attention (scores ─► softmax ─► P·V)
+    GEMM qkv ─► split_qkv_cache (q out; k, v into the KV cache) ─► attention from the cache
+                                                    (scores ─► softmax ─► P·V)
     GEMM attn-proj ─► residual_bias_layernorm(ln_2)
     GEMM fc ─► bias_gelu ─► GEMM mlp-proj ─► residual_bias_layernorm(next ln_1, or ln_f)
 GEMM LM head (last position only, FP32 output)
@@ -103,19 +105,31 @@ more than one kernel for a GEMM), whatever the number of tokens. At batch 1 each
 | Launch | one thread per output element (`N·C`), 256 threads/block |
 | Layout | `q, k, v [N, H, D]`. `[N, C]` and `[N, H, D]` share the same flat index since `C = H·D` (head `h` = channels `h·64 … h·64+63`, HF's split order) |
 | Bytes moved | N·3C·2 read + N·3C·2 written |
-| Notes | Pre-scaling q here means attention never multiplies by 1/√D. **Day 8** adds writing k and v into the KV cache at `(slot, head, position)` |
+| Notes | Pre-scaling q here means attention never multiplies by 1/√D. Since Day 8 the model uses `split_qkv_cache_kernel` (below); this version is kept for the tests |
 | Tested by | `SplitQKV.MatchesCpu` |
+
+### `split_qkv_cache_kernel` — QKV split + bias + KV-cache write (plan §9.4, Day 8)
+| | |
+|---|---|
+| File | `csrc/kernels/qkv_split_cache.cu` |
+| Computes | the same q, k, v as above; q goes to `q [N, H, D]`, k and v go **straight into the KV cache** |
+| Launch | one thread per `(token, channel)` (`N·C`), 256 threads/block |
+| Layout | cache (one layer): `k_cache, v_cache [num_slots][H][max_seq][D]`; token `t` goes to slot `tok_slot[t]`, position `tok_pos[t]` (device `int32 [N]` arrays), so one launch can serve tokens of many sequences (Day 20) |
+| Bytes moved | N·3C·2 read + N·3C·2 written (same as the Day 5 version, just scattered into the cache) |
+| Notes | The cache is written **before** attention, so attention always reads keys/values from the cache: prefill and decode share one layout. Writes of one `(slot, head, pos)` row are 64 contiguous halves |
+| Tested by | `SplitQKVCache.WritesQAndCacheAtSlotAndPosition` (5 tokens of 3 sequences at mixed positions; every other cache entry must stay untouched) |
 
 ### Naive causal attention: `attn_scores` → `attn_softmax` → `attn_pv` (plan §9.5)
 | | |
 |---|---|
-| File | `csrc/kernels/attention_naive.cu` (one launch function, three kernels) |
-| Computes | per head: `S = q·kᵀ` (q pre-scaled), `S[i, j] = −∞` for `j > i` (causal mask), `P = softmax(S)` row-wise, `out = P·v` |
-| Launch | **scores:** one thread per `(h, i, j)`, H·T² threads. **softmax:** one warp per row `(h, i)`, in place, max-subtracted (`exp(s − max)` cannot overflow). **P·V:** one thread per `(i, h, d)` |
-| Layout | `q, k, v, out [T, H, D]` for **one** sequence; `scores`: FP32 scratch `[H, T, T]` |
-| Bytes moved | O(H·T²): at T = 1024 the score matrix alone is 48 MB, written and re-read several times |
-| Why naive | Simplest correct version. Kept permanently as the **reference** that the tiled online-softmax kernel (Day 15) is tested against |
-| Tested by | `AttentionNaive.MatchesCpu` (T = 1, 5, 64), `MatchesCpuEdgeSizes` (2, 31, 32, 33, 100 and tiny heads), `FirstTokenSeesOnlyItself`, and the whole-layer `Layer0.MatchesHuggingFaceBlock0` |
+| File | `csrc/kernels/attention_naive.cu` (two launch functions, three kernels) |
+| Computes | per head, for T queries at positions `start … start+T−1` and `Tk = start + T` keys: `S = q·kᵀ` (q pre-scaled), `S[i, j] = −∞` for `j > start + i` (causal mask), `P = softmax(S)` row-wise, `out = P·v` |
+| Launch | **scores:** one thread per `(h, i, j)`, H·T·Tk threads. **softmax:** one warp per row `(h, i)`, in place, max-subtracted (`exp(s − max)` cannot overflow). **P·V:** one thread per `(i, h, d)` |
+| Layout | `q, out [T, H, D]` for **one** sequence; `scores`: FP32 scratch `[H, T, Tk]`. Keys/values are addressed through two strides, so the same kernels read either layout: `launch_attention_naive` — separate `k, v [T, H, D]` (Day 5, start = 0); `launch_attention_naive_cache` — one slot of the KV cache `[slot][H][max_seq][D]` (Day 8, used by the model) |
+| Bytes moved | O(H·T·Tk): at T = 1024 the score matrix alone is 48 MB, written and re-read several times |
+| Why naive | Simplest correct version. Kept permanently as the **reference** that the tiled online-softmax kernel (Day 15) and decode kernel (Day 9) are tested against |
+| Notes | Masked positions are never loaded, so cache positions ≥ Tk (stale data from a finished sequence, or never written) are never read. The cache tests fill them with NaN to prove it |
+| Tested by | `AttentionNaive.MatchesCpu` (T = 1, 5, 64), `MatchesCpuEdgeSizes` (2, 31, 32, 33, 100 and tiny heads), `FirstTokenSeesOnlyItself`, the whole-layer `Layer0.MatchesHuggingFaceBlock0`; from the cache: `AttentionNaiveCache.PrefillMatchesCpu` (T = 1 … 100), `ContinuationMatchesCpu` (start > 0, incl. T = 1 at the last position of a slot), `BitIdenticalToPlainLayout` |
 
 ## GEMMs (cuBLAS, plan §8.3)
 
@@ -140,7 +154,6 @@ any transposition mistake), `XW_GPT2Shapes`, `XWt_LMHeadShape`, `XWt_Fp32OutLMHe
 
 | Day | Kernel | Change |
 |---|---|---|
-| 8 | `split_qkv_cache` | also writes k, v into the KV cache `[slot][H][max_seq][D]` |
 | 9 | `decode_attention` | one query per sequence, reads keys/values from the cache |
 | 10 | LayerNorm, GELU, embedding | `half2` vectorization everywhere, `C` as a template parameter; before/after GB/s |
 | 11 | `argmax` | greedy sampling on the GPU (copy back 4 bytes instead of 200 KB) |

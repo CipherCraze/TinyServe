@@ -107,10 +107,11 @@ Transformers.
 | LayerNorm (+ fused residual/bias) | `csrc/kernels/layernorm.cu` | One warp per row, values kept in registers, two-pass FP32 statistics |
 | GEMM | `csrc/runtime/gemm.cpp` | Row-major wrappers over `cublasGemmEx` (FP16 in, FP32 compute) |
 | Bias / bias+GELU | `csrc/kernels/bias_act.cu` | tanh-approximation GELU (`gelu_new`) |
-| QKV split | `csrc/kernels/qkv_split_cache.cu` | Adds bias, pre-scales q by 1/√D; KV-cache write comes on Day 8 |
-| Naive attention | `csrc/kernels/attention_naive.cu` | Materializes H×T×T scores; kept as the reference for the fast kernels |
+| QKV split + KV-cache write | `csrc/kernels/qkv_split_cache.cu` | Adds bias, pre-scales q by 1/√D, writes k and v into the cache at `(slot, head, position)` |
+| Naive attention | `csrc/kernels/attention_naive.cu` | Materializes H×T×Tk scores; reads keys/values from the KV cache; kept as the reference for the fast kernels |
+| KV cache + slot allocator | `csrc/runtime/kv_cache.cpp` | One `cudaMalloc` for all layers, layout `[slot][H][max_seq][D]`; CPU free list with O(1) acquire/release; released slots are not cleared (attention never reads past a sequence's length) |
 | GPT-2 model | `csrc/runtime/model.cpp` | 12 layers as in §8.2; one preallocated arena; LM head only on the last position; **FP32 logits** (FP16 steps of 0.0625 at |logit|≈100 could turn near-ties into ties) |
-| Python bindings | `csrc/bindings/pybind_module.cpp` | `GPT2Model.forward_logits / forward_debug / generate_greedy`, GIL released while the GPU works |
+| Python bindings | `csrc/bindings/pybind_module.cpp` | `GPT2Model.forward_logits / forward_cached / forward_debug / generate_greedy`, GIL released while the GPU works |
 
 ### Accuracy (Day 6)
 

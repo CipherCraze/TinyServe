@@ -32,11 +32,27 @@ void launch_residual_bias_layernorm(half* x_inout, const half* delta, const half
 void launch_split_qkv(const half* qkv, const half* b_qkv, half* q, half* k, half* v, int N, int H,
                       int D, float q_scale, cudaStream_t stream = 0);
 
+// csrc/kernels/qkv_split_cache.cu (plan §9.4, Day 8): as above, but token t's k and v are written
+// into the KV cache (one layer: [num_slots, H, max_seq, D]) at slot tok_slot[t], position
+// tok_pos[t]. q [N, H, D] as before. tok_slot, tok_pos: device int32 [N].
+void launch_split_qkv_cache(const half* qkv, const half* b_qkv, half* q, half* k_cache,
+                            half* v_cache, const int* tok_slot, const int* tok_pos, int N, int H,
+                            int D, int max_seq, float q_scale, cudaStream_t stream = 0);
+
 // csrc/kernels/attention_naive.cu (plan §9.5): causal attention for ONE sequence of T tokens.
 // q (pre-scaled by 1/sqrt(D)), k, v: [T, H, D]; out: [T, H, D] = [T, C].
 // scores: float scratch of H * T * T elements.
 void launch_attention_naive(const half* q, const half* k, const half* v, half* out, float* scores,
                             int T, int H, int D, cudaStream_t stream = 0);
+
+// csrc/kernels/attention_naive.cu, Day 8: the same attention reading keys/values from the KV
+// cache (one layer: [num_slots, H, max_seq, D]). The T queries q [T, H, D] are at positions
+// start_pos .. start_pos+T-1 of `slot`; they attend to cached positions 0 .. start_pos+T-1,
+// which must already be written. Positions beyond that are never read.
+// scores: float scratch of H * T * (start_pos + T) elements.
+void launch_attention_naive_cache(const half* q, const half* k_cache, const half* v_cache,
+                                  half* out, float* scores, int slot, int start_pos, int T, int H,
+                                  int D, int max_seq, cudaStream_t stream = 0);
 
 // csrc/kernels/bias_act.cu (plan §9.3). x: [rows, C] updated in place; b: [C]. C must be even.
 void launch_bias_add(half* x, const half* b, int rows, int C, cudaStream_t stream = 0);

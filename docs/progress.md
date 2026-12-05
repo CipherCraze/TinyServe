@@ -6,8 +6,8 @@ plan; see [design.md](design.md) for the architecture and decisions.
 
 ## Milestones
 
-> **Overall (updated 2026-12-03):** Days 0–7 done (except the GCP quota request + background reading). **Milestone 1 reached: GPT-2 runs end-to-end and matches HF.** On schedule.
-> 30/30 C++ tests + 14/14 Python tests pass; CI green; **Week 1 complete**, tagged `milestone-1-correct`. **Next: Day 8** — KV cache (`KVCache`, `SlotAllocator`, cache-writing QKV split).
+> **Overall (updated 2026-12-05):** Days 0–8 done (except the GCP quota request + background reading). **Milestone 1 reached: GPT-2 runs end-to-end and matches HF.** On schedule.
+> 40/40 C++ tests + 22/22 Python tests pass. **Day 8:** KV cache in place — the forward pass writes K/V into cache slots and attention reads them back; logits bit-identical to Day 6. **Next: Day 9** — decode path (`decode_attention` kernel, prefill + N decode steps).
 
 | Milestone | Target day | Status |
 |---|---|---|
@@ -96,10 +96,11 @@ Days 7, 14, 21 and 28 are buffer/write-up days.
 ### Week 2: KV cache, decode path, fused kernels, first profiling
 
 **Day 8: KV cache**
-- [ ] `KVCache` allocation; `SlotAllocator`; `split_qkv_cache_kernel` writing into the cache.
-- [ ] Rewrite the naive attention to read K/V from the cache layout.
+- [x] `KVCache` allocation; `SlotAllocator`; `split_qkv_cache_kernel` writing into the cache. *(`kv_cache.h/.cpp`: one `cudaMalloc`, layout `[slot][H][max_seq][D]`, 36 KB/token, 8 slots by default; tests: CPU-only `SlotAllocator.*` + `KVCache.RejectsBadShape` (run in CI), `SplitQKVCache` checks every cache entry)*
+- [x] Rewrite the naive attention to read K/V from the cache layout. *(same kernels, K/V read through strides; queries can start at any position → `GPT2Model::forward_cached(slot, start_pos, ids)`; tests vs CPU with every unread cache entry set to NaN, incl. T = 1 continuation = a decode step)*
 
 **Done when:** prefill-from-cache gives the same logits as Day 6.
+> **Status (2026-12-05):** ✅ done — logits **bit-identical** to Day 6 on all 10 prompts (and identical greedy tokens). Feeding a prompt in chunks / one token at a time through the cache matches the one-pass logits within FP16 noise (max |diff| ≤ 0.45, same size as PyTorch's own FP16-vs-FP32 error); a slot holding the wrong history is off by ~12. 40/40 C++ + 22/22 Python tests pass (3/3 repeat runs); `compute-sanitizer` memcheck: 0 errors.
 
 **Day 9: Decode path**
 - [ ] `BatchPlan` for decode (one token, position = cur_len).
