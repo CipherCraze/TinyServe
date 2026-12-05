@@ -76,8 +76,15 @@ public:
 
 private:
     using Capture = std::map<std::string, std::vector<float>>;
-    // Returns the number of logit rows written to logits_ (all tokens if all_logits).
-    int run(const BatchPlan& plan, bool all_logits, Capture* capture);
+    struct Logits {
+        const float* data;  // FP32 [rows, V] on the GPU
+        int rows;
+    };
+    // Issues one step on the GPU and returns where its logits will be: each sequence's last
+    // token, or every token with all_logits. It does NOT wait for the GPU: every caller ends
+    // with a blocking copy to the CPU, which waits for the whole step (one sync per step).
+    Logits run(const BatchPlan& plan, bool all_logits, Capture* capture);
+    float* debug_logits(int rows);  // the all-positions buffer, allocated on first use
 
     GPT2Config cfg_;
     int max_tokens_;
@@ -86,15 +93,30 @@ private:
     std::unique_ptr<DeviceArena> arena_;
     std::unique_ptr<KVCache> kv_;
 
-    // Workspace, carved out of arena_ once in the constructor (plan §7.2).
-    // slot_ and pos_ tell the QKV split where each token's k and v go in the cache;
-    // seq_slot_ and seq_len_ tell decode attention where each sequence's keys/values are.
-    // last_idx_ / last_hidden_: each sequence's last token, gathered for the LM head;
-    // next_tok_: GPU argmax output.
+    // Step metadata (plan §8.1): one block of int32 on the GPU, filled from a pinned host copy
+    // with ONE asynchronous upload per step. Layout: ids_[N], pos_[N], slot_[N] per token, then
+    // seq_slot_[S], seq_len_[S], last_idx_[S] per sequence (N = max_tokens, S = num_slots).
+    // slot_ and pos_ tell the QKV split where each token's k and v go in the cache; seq_slot_
+    // and seq_len_ tell decode attention where each sequence's keys/values are; last_idx_ picks
+    // each sequence's last token for the LM head.
+    int* meta_ = nullptr;
+    int* meta_host_ = nullptr;  // pinned (cudaMallocHost), same layout
+    size_t meta_count_ = 0;
     int *ids_ = nullptr, *pos_ = nullptr, *slot_ = nullptr, *seq_slot_ = nullptr,
-        *seq_len_ = nullptr, *last_idx_ = nullptr, *next_tok_ = nullptr;
+        *seq_len_ = nullptr, *last_idx_ = nullptr;
+
+    // Workspace, carved out of arena_ once in the constructor (plan §7.2).
+    // next_tok_: GPU argmax output; last_hidden_: the gathered LM-head input.
+    int* next_tok_ = nullptr;
     half* last_hidden_ = nullptr;
     half *x_ = nullptr, *ln_ = nullptr, *qkv_ = nullptr, *q_ = nullptr, *att_ = nullptr,
          *proj_ = nullptr, *fc_ = nullptr;
-    float *scores_ = nullptr, *logits_ = nullptr;
+    float* scores_ = nullptr;
+    float* logits_ = nullptr;  // one row per sequence (num_slots rows): what generation needs
+
+    // Logits for every position of a prompt (forward_debug, forward_logits(all_positions)):
+    // up to 1024 x 50257 FP32 = 196 MiB, so it is allocated only when a debug/test call asks
+    // for it, not at startup (measured on Day 13: it was a third of TinyServe's memory).
+    float* debug_logits_ = nullptr;
+    int debug_logits_rows_ = 0;
 };

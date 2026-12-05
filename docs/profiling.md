@@ -27,7 +27,7 @@ browse the full timeline.)
 **NVTX ranges** (`csrc/include/tinyserve/nvtx.h`) label the timeline: `generate` (one timed
 run), `prefill` / `decode` (one engine step), `upload metadata`, `embedding`, `layer_0` …
 `layer_11` each containing `attention` and `mlp`, `lm_head`, `wait for GPU` (the CPU waiting for
-the step's GPU work), `argmax + copy`. Without a profiler they cost nothing measurable (decode
+the step's GPU work; until Day 14 followed by a separate `argmax + copy`), `sample (CPU)`. Without a profiler they cost nothing measurable (decode
 speed 403–413 tokens/s with and without them).
 
 `scripts/analyze_nsys.py` cuts the timed run into steps (decode: from one step to the next, i.e.
@@ -130,7 +130,8 @@ Time per operation:
 
    Fixes to try, biggest first: **CUDA Graphs** (replay the whole step's ~136 kernels as one
    launch; plan §23, Day 26 candidate), launching `argmax` before synchronizing (one sync per step
-   instead of two), and one packed metadata upload (plan §8.1).
+   instead of two), and one packed metadata upload (plan §8.1). The last two were done on Day 14
+   (see below).
 3. **cuBLAS adds hidden work at M = 1.** For the QKV and MLP-projection GEMMs it chooses split-K
    kernels: 24 extra reduce kernels and 12 `cudaMemsetAsync` per token (~73 µs), and it checks the
    stream's graph-capture state 192 times per token (`cuStreamGetCaptureInfo`). Worth comparing
@@ -168,6 +169,32 @@ and a key row, and the full 12 × 512 × 512 score matrix goes through memory se
 GEMMs together are 12%. This is the target of the tiled FlashAttention-style prefill kernel
 (Days 15–16); the time to first token should drop by several times once it lands.
 
+## Day 14 follow-up: one upload and one wait per step
+
+Two of the fixes listed above were small enough to do right away:
+
+- **One metadata upload.** The step's token ids, positions, KV slots and per-sequence data are
+  written into one pinned (page-locked) host buffer and sent with a single `cudaMemcpyAsync`,
+  instead of 5–6 separate blocking copies (one of them in the middle of prefill).
+- **One wait per step.** `run()` no longer synchronizes the device: `argmax` is queued straight
+  after the LM head, and the only wait is the blocking copy of the result to the CPU (NVTX
+  `wait for GPU`).
+
+The same decode profile (median of 127 steps) before and after:
+
+| per step | Day 12 | Day 14 |
+|---|---:|---:|
+| GPU idle | 422 µs (17%) | **353 µs (14%)** |
+| memcpy per step | 6 | **2** |
+| CPU: issuing the step's work | 1,272 µs | **1,104 µs** |
+| wall time (under the profiler) | 2,540 µs | 2,503 µs |
+
+**Result: ~70 µs less GPU idle per token, but no measurable speed-up without the profiler**:
+alternating the old and new `generate_cli` 3 times each (pinned to the P-cores, 10 runs each)
+gave 2.38–2.42 ms/token before and 2.38–2.43 after. 70 µs is ~3% of a step, about as much as
+kernel times vary between runs. The remaining idle time is the ~150 gaps between back-to-back
+kernels, which only CUDA Graphs (Day 26 candidate) remove.
+
 ## Profiler overhead
 
 Under `nsys` a decode step took 2,540 µs vs 2,420–2,480 µs without it (~3–5%), and the 512-token
@@ -176,7 +203,8 @@ profile is for; absolute speeds come from runs without the profiler.
 
 ## Next profiling passes
 
-- Day 13: HF baseline vs TinyServe with the same prompts (`docs/benchmarks.md`).
+- Day 13: HF baseline vs TinyServe with the same prompts (`docs/benchmarks.md`). ✅
+- Day 14: one metadata upload + one wait per step (above). ✅
 - Day 16: `ncu` on prefill attention v1 vs v2 (registers, occupancy).
 - Day 19: `ncu --set full` on every kernel + the roofline plot.
 - Day 20: the same decode profile at B = 1 … 32 (how much of the step batching makes "free").

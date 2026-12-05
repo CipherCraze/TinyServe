@@ -6,8 +6,8 @@ plan; see [design.md](design.md) for the architecture and decisions.
 
 ## Milestones
 
-> **Overall (updated 2026-12-05):** Days 0–13 done (except the GCP quota request + background reading). **Milestones 1–3 reached: GPT-2 matches HF; KV-cached decoding matches recompute; first profiling + baseline numbers.** On schedule.
-> 63/63 C++ tests + 37/37 Python tests pass. **Day 13:** TinyServe 4.4× faster than HF at batch-1 decode; HF faster on long-prompt prefill and memory (`docs/benchmarks.md`). **Next: Day 14** — buffer: `compute-sanitizer` over the test suite, tag `milestone-2-kvcache`.
+> **Overall (updated 2026-12-06):** Days 0–14 done (except the GCP quota request + background reading). **Week 2 complete.** **Milestones 1–3 reached: GPT-2 matches HF; KV-cached decoding matches recompute; first profiling + baseline numbers.** On schedule.
+> 63/63 C++ tests + 38/38 Python tests pass, sanitizer-clean. TinyServe 4.5× faster than HF at batch-1 decode and now uses less memory (360 vs 394 MB); HF still faster on long-prompt prefill (`docs/benchmarks.md`). **Next: Day 15** — tiled prefill attention v1 (tag `milestone-2-kvcache` first).
 
 | Milestone | Target day | Status |
 |---|---|---|
@@ -147,8 +147,11 @@ Days 7, 14, 21 and 28 are buffer/write-up days.
 > Found on the way: results varied ±40% because Windows sometimes runs the benchmark on the i7-13650HX's E-cores (decode 4.2–4.3 vs 2.4–2.5 ms/token on P-cores); both scripts now take `--cpu-affinity` (results use P-cores `FFF` for both systems). 63/63 C++ + 37/37 Python tests pass.
 
 **Day 14: Buffer + write-up**
-- [ ] Catch up. Run `compute-sanitizer` over the test suite and fix any issues.
-- [ ] Tag `milestone-2-kvcache`.
+- [x] Catch up. Run `compute-sanitizer` over the test suite and fix any issues. *(C++ suite (63 tests): memcheck, racecheck, synccheck, initcheck: **0 errors**; Python model tests (prefill, decode, sampling, the new lazy buffer) under memcheck: **0 errors**. Nothing to fix. Catch-up from the Day 12–13 findings: **one packed metadata upload per step** (pinned host buffer, one `cudaMemcpyAsync` instead of 5–6 blocking copies), **one wait per step** (argmax queued before the only blocking copy), **196 MiB all-positions logits buffer allocated on first use** (new test). README, `benchmarks.md`, `profiling.md`, `design.md` updated)*
+- [ ] Tag `milestone-2-kvcache`. *(after the Day 14 commit: `git tag milestone-2-kvcache` + `git push origin milestone-2-kvcache`)*
+
+**Done when:** the test suite is sanitizer-clean and the milestone is tagged.
+> **Status (2026-12-06):** ✅ done (tag pending) — sanitizers clean; 63/63 C++ + 38/38 Python tests pass. **Peak GPU memory 556 → 360 MB, now below HF (394 MB).** Decode profile: GPU idle 422 → 353 µs per token (17% → 14%), 6 → 2 copies per step, but no measurable speed change without the profiler (2.38–2.42 vs 2.38–2.43 ms/token, alternating old/new builds pinned to the P-cores): 70 µs is within run-to-run noise; the rest of the idle time is launch gaps → CUDA Graphs (Day 26). Re-run benchmark: decode 410 vs HF 90 tokens/s (4.5×).
 
 ### Week 3: Fast attention, custom matmul, roofline, batched decode
 

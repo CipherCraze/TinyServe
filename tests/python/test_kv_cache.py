@@ -61,3 +61,22 @@ def test_bad_arguments_raise(model):
         model.forward_cached(0, model.max_tokens - 1, [1, 2])  # runs past the end of the slot
     with pytest.raises(ValueError):
         model.forward_cached(0, 0, [])
+
+
+def test_all_positions_logits_buffer_is_allocated_on_first_use(engine_module, manifest32):
+    """Day 14: the [max_tokens, V] FP32 logits buffer is only needed by debug/test calls, so the
+    model allocates it on the first such call (once), not at startup."""
+    from conftest import WEIGHTS
+
+    small = engine_module.GPT2Model(str(WEIGHTS), max_tokens=256, num_slots=1)
+    expected_mib = 256 * 50257 * 4 / 2**20  # 49 MiB
+    ids = manifest32["prompts"][0]["ids"]
+    small.forward_logits(ids)  # normal path: no big buffer
+    free0 = engine_module.gpu_memory_info()[0]
+    small.forward_logits(ids, all_positions=True)
+    free1 = engine_module.gpu_memory_info()[0]
+    small.forward_logits(ids, all_positions=True)
+    free2 = engine_module.gpu_memory_info()[0]
+    used_mib, again_mib = (free0 - free1) / 2**20, (free1 - free2) / 2**20
+    assert expected_mib - 4 <= used_mib <= expected_mib + 8, used_mib
+    assert abs(again_mib) < 4, again_mib  # reused, not allocated again
