@@ -1,6 +1,7 @@
 # TinyServe — Kernels (v0)
 
-> Status: **v0** (Day 7), updated Day 8 (KV cache) and Day 9 (decode attention). Every kernel in the engine today: what it
+> Status: **v0** (Day 7), updated Day 8 (KV cache), Day 9 (decode attention) and Day 10
+> (vectorized LayerNorm, measured bandwidth). Every kernel in the engine today: what it
 > computes, how it is launched, the memory layout it expects, and how it is tested. Later versions
 > add the decode and FlashAttention-style kernels plus measured bandwidth (Day 10) and roofline
 > numbers (Day 19).
@@ -19,7 +20,19 @@
   `KERNEL_CHECK()` (`cudaGetLastError`; with `-DTINYSERVE_DEBUG_SYNC` it also synchronizes so an
   error is reported at the kernel that caused it).
 - **Bytes moved** below is the minimum DRAM traffic per call, the number that matters for these
-  memory-bound kernels. Day 10 measures achieved GB/s against it.
+  memory-bound kernels. `bench_kernels` (Day 10) measures achieved GB/s against it; results and
+  the before/after table are in [`results/bench_kernels.md`](../results/bench_kernels.md).
+
+**Measured on the RTX 3050 laptop (Day 10, N = 8192 rows, copy speed = 150 GB/s):**
+
+| Kernel | GB/s | % of copy |
+|---|---:|---:|
+| `embedding` | 153 | 100% |
+| `layernorm` | 153 | 100% (was 53 before Day 10) |
+| `residual_bias_layernorm` | 155 | 100% (was 73 before Day 10) |
+| `bias_gelu` | 155 | 100% |
+| `split_qkv_cache` | 155 | 100% |
+| `decode_attention` (T = 1024) | 17 / 76 / 96 at B = 1 / 8 / 32 | 11% / 50% / 64% |
 
 ## Where each kernel runs in one forward pass (plan §8.2)
 
@@ -69,23 +82,26 @@ microseconds of overhead, which is why CUDA Graphs (plan §23) matter later.
 | File | `csrc/kernels/layernorm.cu` |
 | Computes | `out = (x − mean) / sqrt(var + eps) · γ + β` per row, eps = 1e-5 |
 | Launch | **one warp (32 threads) per row**, 8 rows per 256-thread block, grid = ⌈rows/8⌉ |
+| Versions (Day 10) | **fast** `layernorm_vec_kernel<C>` for C ∈ {256, 512, 768, 1024} with all pointers 16-byte aligned (always true in the model): every access is a 16-byte load/store of 8 halves; lane l handles columns `[8l, 8l+8)`, `[256+8l, …)`, …, so one warp instruction moves 512 contiguous bytes; `C` is a template parameter so all loops unroll. **generic** `layernorm_kernel`: any C ≤ 1024, one half per access (other widths, misaligned pointers) |
 | Layout | `x, out [rows, C]`, `γ, β [C]`; `C ≤ 1024`; `out` must not alias `x` |
 | Bytes moved | rows·C·2 read + rows·C·2 written (+ γ, β, cached) |
+| Measured | fast path 153 GB/s = copy speed (generic version: 53 GB/s; the runtime-length loop kept the per-lane array out of registers) |
 | Notes | Each lane keeps its `C/32` values (24 for GPT-2) **in registers**, so `x` is read once. **Two-pass** statistics (mean, then Σ(x−mean)²) in FP32: stable even when the mean is large, unlike the one-pass Σx² − (Σx)² formula. Sums are combined with `__shfl_xor_sync` warp shuffles, no shared memory |
 | Used for | layer 0's `ln_1` only; every other LayerNorm is fused (next kernel) |
-| Tested by | `LayerNorm.MatchesCpuReference` (6 row counts × 5 widths incl. 1000), `StableWithLargeMean`, `MatchesHuggingFaceLayer0` |
+| Tested by | `LayerNorm.MatchesCpuReference` (6 row counts × 7 widths: 256/512/768/1024 take the fast path, 32/64/1000 the generic one), `MisalignedPointersFallBack`, `StableWithLargeMean`, `MatchesHuggingFaceLayer0` |
 
 ### `residual_bias_layernorm_kernel` — fused residual + bias + LayerNorm (plan §9.2)
 | | |
 |---|---|
 | File | `csrc/kernels/layernorm.cu` |
 | Computes | `x ← x + delta + bias` (in place), then `ln_out = LayerNorm(x)` |
-| Launch | same as `layernorm_kernel`: one warp per row |
+| Launch | same as `layernorm_kernel`: one warp per row; same fast (16-byte, templated on C) and generic versions |
 | Layout | `x, delta, ln_out [rows, C]`, `bias, γ, β [C]` |
 | Bytes moved | 2·rows·C·2 read + 2·rows·C·2 written |
 | Why fused | Unfused this is 3 kernels (bias add, residual add, LayerNorm) and 2 extra round trips of the residual stream through memory. It runs twice per layer: after the attention projection (with `ln_2`) and after the MLP projection (with the **next** layer's `ln_1`, or `ln_f` after layer 11) |
+| Measured | fast path 155 GB/s = copy speed (generic version: 73 GB/s) |
 | Notes | LayerNorm statistics use the FP32 sum *before* rounding x to FP16 |
-| Tested by | `LayerNorm.ResidualBiasMatchesCpu` (checks both outputs; the residual must match bit-for-bit) |
+| Tested by | `LayerNorm.ResidualBiasMatchesCpu` (widths 64 … 1024 through both versions; checks both outputs; the residual must match bit-for-bit) |
 
 ### `bias_add_kernel` / `bias_gelu_kernel` (plan §9.3)
 | | |
@@ -168,7 +184,6 @@ any transposition mistake), `XW_GPT2Shapes`, `XWt_LMHeadShape`, `XWt_Fp32OutLMHe
 
 | Day | Kernel | Change |
 |---|---|---|
-| 10 | LayerNorm, GELU, embedding | `half2` vectorization everywhere, `C` as a template parameter; before/after GB/s |
 | 11 | `argmax` | greedy sampling on the GPU (copy back 4 bytes instead of 200 KB) |
 | 15–16 | `prefill_attention` | FlashAttention-style tiled online softmax, replaces the naive path |
 | 17–18 | `matmul_custom` | K1 naive → K5 register-blocked (→ K6 tensor cores), benchmarked against cuBLAS |

@@ -37,7 +37,9 @@ std::vector<float> layernorm_cpu(const std::vector<float>& x, const std::vector<
     return out;
 }
 
-void check_random(int rows, int C, float offset) {
+// shift > 0 moves x and out by `shift` halves, so they are NOT 16-byte aligned: the launcher
+// must then fall back to the generic kernel (Day 10) and still be correct.
+void check_random(int rows, int C, float offset, int shift = 0) {
     std::mt19937 rng(42 + rows * 7 + C);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> x((size_t)rows * C), g(C), b(C);
@@ -49,11 +51,15 @@ void check_random(int rows, int C, float offset) {
     g = round_to_half(g);
     b = round_to_half(b);
 
-    DeviceBuffer<half> d_x(to_half(x)), d_g(to_half(g)), d_b(to_half(b)), d_out(x.size());
-    launch_layernorm(d_x.get(), d_g.get(), d_b.get(), d_out.get(), rows, C, 1e-5f);
+    std::vector<float> x_buf(shift, 0.f);
+    x_buf.insert(x_buf.end(), x.begin(), x.end());
+    DeviceBuffer<half> d_x(to_half(x_buf)), d_g(to_half(g)), d_b(to_half(b)),
+        d_out(std::vector<half>(x.size() + shift, __float2half(0.f)));  // zeroed padding
+    launch_layernorm(d_x.get() + shift, d_g.get(), d_b.get(), d_out.get() + shift, rows, C, 1e-5f);
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    auto got = to_float(d_out.download());
+    auto all = to_float(d_out.download());
+    std::vector<float> got(all.begin() + shift, all.end());
     auto ref = layernorm_cpu(x, g, b, rows, C, 1e-5f);
     for (size_t i = 0; i < ref.size(); ++i)
         // Output is rounded to FP16 (~5e-4 relative) plus small FP32 statistics error.
@@ -66,8 +72,15 @@ void check_random(int rows, int C, float offset) {
 TEST(LayerNorm, MatchesCpuReference) {
     if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
     for (int rows : {1, 7, 8, 9, 33, 512})
-        for (int C : {32, 64, 768, 1000, 1024})  // 1000: not a multiple of 32
+        // 256/512/768/1024 take the fast vectorized path, the others the generic one.
+        for (int C : {32, 64, 256, 512, 768, 1000, 1024})  // 1000: not a multiple of 32
             check_random(rows, C, 0.f);
+}
+
+// Day 10: misaligned pointers must use the generic kernel, never a 16-byte load.
+TEST(LayerNorm, MisalignedPointersFallBack) {
+    if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
+    for (int shift : {1, 2, 4}) check_random(9, 768, 0.f, shift);
 }
 
 TEST(LayerNorm, StableWithLargeMean) {
@@ -121,7 +134,7 @@ TEST(LayerNorm, MatchesHuggingFaceLayer0) {
 TEST(LayerNorm, ResidualBiasMatchesCpu) {
     if (!has_gpu()) GTEST_SKIP() << "no CUDA device";
     for (int rows : {1, 7, 9, 64})
-        for (int C : {64, 768, 1000}) {
+        for (int C : {64, 256, 512, 768, 1000, 1024}) {
             std::mt19937 rng(rows * 131 + C);
             std::normal_distribution<float> nd(0.f, 1.f);
             std::vector<float> x((size_t)rows * C), d(x.size()), bias(C), g(C), b(C);

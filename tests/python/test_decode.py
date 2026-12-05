@@ -5,8 +5,8 @@ everything earlier from the KV cache. generate_greedy_recompute is the Day 6 ver
 the whole sequence for every token. Both must produce exactly the same tokens.
 """
 
-import numpy as np
 import pytest
+from conftest import assert_logits_close_to_hf
 
 pytestmark = pytest.mark.gpu
 
@@ -23,20 +23,17 @@ def test_kv_cached_greedy_matches_recompute(model, manifest32):
 
 
 @pytest.mark.parametrize("p", [0, 6, 8])
-def test_decode_steps_match_full_forward(model, manifest32, p):
+def test_decode_steps_are_accurate(model, manifest32, p):
     """Prefill all but the last few tokens, then feed the rest one decode step at a time: each
-    step's logits must match the corresponding row of a single full forward pass."""
+    step's logits must be as accurate (vs HF FP32) as a full forward pass is."""
     ids = manifest32["prompts"][p]["ids"]
-    full = model.forward_logits(ids, all_positions=True)
     k = max(1, len(ids) - 6)
     slot = 4
     model.forward_cached(slot, 0, ids[:k])
     for pos in range(k, len(ids)):
         logits = model.decode([slot], [pos], [ids[pos]])
         assert logits.shape == (1, 50257)
-        # FP16 noise level, as in test_kv_cache.py (a wrong cache read is off by many units).
-        diff = float(np.abs(logits[0] - full[pos]).max())
-        assert diff < 0.6, f"prompt {p}, position {pos}: max |diff| = {diff:.4f}"
+        assert_logits_close_to_hf(logits, p, slice(pos, pos + 1), f"prompt {p}, position {pos}")
 
 
 def test_generation_stops_at_max_tokens(engine_module, manifest32):

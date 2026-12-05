@@ -6,8 +6,8 @@ plan; see [design.md](design.md) for the architecture and decisions.
 
 ## Milestones
 
-> **Overall (updated 2026-12-05):** Days 0–9 done (except the GCP quota request + background reading). **Milestones 1 and 2 reached: GPT-2 matches HF; KV-cached decoding matches recompute.** On schedule.
-> 47/47 C++ tests + 28/28 Python tests pass; full re-verification of Days 0–8 done on 2026-12-05 (fresh build, CI-style no-GPU run, `compute-sanitizer` 0 errors). **Next: Day 10** — kernel fusion and vectorization (`half2`, `bench_kernels` GB/s table).
+> **Overall (updated 2026-12-05):** Days 0–10 done (except the GCP quota request + background reading). **Milestones 1 and 2 reached: GPT-2 matches HF; KV-cached decoding matches recompute.** On schedule.
+> 48/48 C++ tests + 28/28 Python tests pass. **Day 10:** all elementwise kernels at copy bandwidth (LayerNorm 2.9×, residual LayerNorm 2.1× faster; `results/bench_kernels.md`). **Next: Day 11** — gather last tokens before the LM head, GPU argmax, CPU sampling (temperature/top-k/top-p).
 
 | Milestone | Target day | Status |
 |---|---|---|
@@ -112,11 +112,13 @@ Days 7, 14, 21 and 28 are buffer/write-up days.
 > Speed (local RTX 3050, rough; real numbers on Day 12–13): KV cache vs recompute 1.1× faster at 32 new tokens, 2.2× at 200, **4.1× at 500**. A decode step costs 2.4 ms at length 2 but 4.6 ms at length 1024: decode attention with B = 1 (12 blocks) is ~10× below memory bandwidth → profile on Day 12, split-K decode later.
 
 **Day 10: Kernel fusion and vectorization**
-- [ ] `half2` loads in LayerNorm, GELU and embedding; template on C.
-- [ ] Use `residual_bias_layernorm` everywhere (§8.2).
-- [ ] `bench_kernels`: report achieved GB/s for each kernel before and after.
+- [x] `half2` loads in LayerNorm, GELU and embedding; template on C. *(embedding + GELU already used `half2` and already ran at copy speed, so unchanged. LayerNorm + fused residual LayerNorm: 16-byte loads (8 halves) and `C` as a template parameter (256/512/768/1024), generic fallback for other widths or misaligned pointers; new tests for both paths)*
+- [x] Use `residual_bias_layernorm` everywhere (§8.2). *(confirmed: already done on Day 6; the only plain LayerNorm is layer 0's `ln_1`, which has no residual before it)*
+- [x] `bench_kernels`: report achieved GB/s for each kernel before and after. *(`csrc/tools/bench_kernels.cu` + `scripts/bench_table.py`; measured before changing anything)*
 
 **Done when:** before/after GB/s table committed to `results/`.
+> **Status (2026-12-05):** ✅ done — `results/bench_kernels.md` (+ before/after CSVs). At N = 8192 rows: **LayerNorm 53 → 153 GB/s (2.9× faster), residual LayerNorm 73 → 155 GB/s (2.1×)**; every elementwise kernel now runs at device-copy speed (150 GB/s, 90% of the 168 GB/s peak). Batch-1 decode barely changes (launch-bound at N = 1); the gain is for prompts and batches. 48/48 C++ + 28/28 Python tests pass (3/3 runs); `compute-sanitizer` memcheck + initcheck: 0 errors.
+> Also: the KV-cache/decode accuracy tests now compare against HF FP32 (within 2× PyTorch FP16's error) instead of against our own full pass, which has its own FP16 noise and made one check fail by chance after the LayerNorm change.
 
 **Day 11: LM-head optimization and sampling**
 - [ ] Gather last tokens before the LM head.

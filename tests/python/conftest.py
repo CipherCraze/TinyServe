@@ -75,3 +75,18 @@ def load_ref(precision: str, prompt: int, name: str) -> np.ndarray:
     stem = REF / precision / f"p{prompt}_{name}"
     meta = json.loads(stem.with_suffix(".json").read_text(encoding="utf-8"))
     return np.fromfile(stem.with_suffix(".bin"), dtype="<f4").reshape(meta["shape"])
+
+
+def assert_logits_close_to_hf(ours: np.ndarray, prompt: int, positions: slice, what: str) -> None:
+    """Our logits for `positions` of a reference prompt must be within 2x of PyTorch FP16's own
+    error vs HF FP32 over the whole prompt (plan §14.3, criterion 3).
+
+    Used instead of comparing two of our own code paths with each other: each path has its own
+    FP16 rounding, so their difference can be up to twice the error of either. Measured on
+    Day 10: our error is 0.06-0.57 where PyTorch FP16's is 0.13-0.32; a wrong KV-cache read is
+    off by ~12.
+    """
+    ref = load_ref("fp32", prompt, "logits")
+    yardstick = np.abs(load_ref("fp16", prompt, "logits") - ref).max()
+    err = float(np.abs(ours - ref[positions]).max())
+    assert err <= 2 * yardstick, f"{what}: max |ours - HF32| = {err:.3f} > 2 x {yardstick:.3f}"

@@ -1,0 +1,20 @@
+label,gpu,kernel,shape,bytes,time_us,gbs,peak_gbs,copy_gbs
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,copy (cudaMemcpy D2D),N=8192,25165824,167.219,150.50,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,embedding,N=8192,37814272,248.627,152.09,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,layernorm,N=8192,25168896,474.522,53.04,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,residual_bias_layernorm,N=8192,50336256,689.442,73.01,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,bias_gelu (C=3072),N=8192,100669440,649.675,154.95,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,split_qkv_cache,N=8192,75567616,486.746,155.25,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,embedding,N=512,2363392,19.121,123.60,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,layernorm,N=512,1575936,24.117,65.34,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,residual_bias_layernorm,N=512,3150336,37.914,83.09,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,bias_gelu (C=3072),N=512,6297600,43.756,143.92,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,split_qkv_cache,N=512,4727296,33.787,139.91,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,embedding,N=1,4616,18.926,0.24,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,layernorm,N=1,6144,19.813,0.31,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,residual_bias_layernorm,N=1,10752,19.328,0.56,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,bias_gelu (C=3072),N=1,18432,14.445,1.28,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,split_qkv_cache,N=1,13832,14.184,0.98,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,decode_attention (T=1024),B=1,3148800,190.355,16.54,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,decode_attention (T=1024),B=8,25190400,331.250,76.05,168.0,150.5
+before,NVIDIA GeForce RTX 3050 6GB Laptop GPU,decode_attention (T=1024),B=32,100761600,1044.736,96.45,168.0,150.5
