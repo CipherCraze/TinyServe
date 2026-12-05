@@ -6,14 +6,14 @@ plan; see [design.md](design.md) for the architecture and decisions.
 
 ## Milestones
 
-> **Overall (updated 2026-12-05):** Days 0–12 done (except the GCP quota request + background reading). **Milestones 1 and 2 reached: GPT-2 matches HF; KV-cached decoding matches recompute.** On schedule.
-> 63/63 C++ tests + 35/35 Python tests pass. **Day 12:** first profile (`docs/profiling.md`): baseline 391 tokens/s batch-1 decode, 136 launches/token, GPU idle 17%; prefill is 85% naive attention. **Next: Day 13** — HF baseline + first comparison table (`bench_hf_baseline.py`, `bench_e2e.py`, `docs/benchmarks.md`).
+> **Overall (updated 2026-12-05):** Days 0–13 done (except the GCP quota request + background reading). **Milestones 1–3 reached: GPT-2 matches HF; KV-cached decoding matches recompute; first profiling + baseline numbers.** On schedule.
+> 63/63 C++ tests + 37/37 Python tests pass. **Day 13:** TinyServe 4.4× faster than HF at batch-1 decode; HF faster on long-prompt prefill and memory (`docs/benchmarks.md`). **Next: Day 14** — buffer: `compute-sanitizer` over the test suite, tag `milestone-2-kvcache`.
 
 | Milestone | Target day | Status |
 |---|---|---|
 | Correct forward pass matches HF | Day 6 | ✅ 2026-12-03 |
 | KV cache + decode matches recompute | Day 9 | ✅ 2026-12-05 |
-| First profiling + baseline numbers | Day 13 | ☐ |
+| First profiling + baseline numbers | Day 13 | ✅ 2026-12-05 |
 | Tiled prefill attention passes all lengths | Day 15 | ☐ |
 | Matmul experiment table | Day 18 | ☐ |
 | Roofline write-up | Day 19 | ☐ |
@@ -139,10 +139,12 @@ Days 7, 14, 21 and 28 are buffer/write-up days.
 > Findings: decode is weight-bandwidth-bound: the GEMMs + LM head stream the 247 MB of weights at 91% of copy speed (ceiling ≈ 600 tokens/s; we are at 65% of it) → batching (Day 20) is the big lever; the LM head alone is 23% of a decode step. Prefill at T = 512 is **85% naive attention** (`attn_scores` alone 73%) → Days 15–16. The remaining 17% GPU idle in decode is mostly per-kernel launch gaps → CUDA Graphs candidate (Day 26). cuBLAS split-K adds 24 kernels + 12 memsets per token at M = 1.
 
 **Day 13: HF baseline and first comparison**
-- [ ] `scripts/bench_hf_baseline.py` and `scripts/bench_e2e.py` (same prompts and settings).
-- [ ] First comparison table (batch 1 decode, prefill T = 512).
+- [x] `scripts/bench_hf_baseline.py` and `scripts/bench_e2e.py` (same prompts and settings). *(scenarios shared through `bench_common.py`: 5 warm-up + 10 runs, median + p90, environment in every CSV row; HF = `GPT2LMHeadModel` FP16 + KV cache + `logits_to_keep=1`, manual loop without per-step sync (HF's best case) and `model.generate()`; new bindings `prefill_greedy` / `decode_greedy` / `gpu_memory_info` / `device_info`, tested)*
+- [x] First comparison table (batch 1 decode, prefill T = 512). *(`scripts/bench_report.py`; also prefill 128 / 1024 and peak memory)*
 
 **Done when:** `results/bench_v1.csv` plus a draft table in `docs/benchmarks.md`.
+> **Status (2026-12-05):** ✅ done — batch-1 decode **401 vs 90 tokens/s: 4.4× faster than HF** (4.1× in a second full run), TTFT 2–5× better for short prompts; same greedy tokens. **HF wins long prompts** (TTFT 14 vs 45 ms at 512, 27 vs 169 ms at 1024: its fused SDPA attention vs our naive attention → Days 15–16) and **memory** (394 vs 556 MB: a 196 MiB all-positions logits buffer only used by debug/test paths → to allocate lazily later). Profiled HF too: its GPU is busy only 27% of a decode step (2.39 ms of work, 260 kernels) vs TinyServe's 83% (2.11 ms, 136 kernels).
+> Found on the way: results varied ±40% because Windows sometimes runs the benchmark on the i7-13650HX's E-cores (decode 4.2–4.3 vs 2.4–2.5 ms/token on P-cores); both scripts now take `--cpu-affinity` (results use P-cores `FFF` for both systems). 63/63 C++ + 37/37 Python tests pass.
 
 **Day 14: Buffer + write-up**
 - [ ] Catch up. Run `compute-sanitizer` over the test suite and fix any issues.

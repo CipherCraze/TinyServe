@@ -57,3 +57,23 @@ def test_decode_rejects_bad_steps(model):
         model.decode([1], [2], [50257])  # no such token
     with pytest.raises(ValueError):
         model.decode([1, 2], [2], [5])  # list lengths differ
+
+
+def test_step_bindings_match_generate(model, manifest32):
+    """prefill_greedy / decode_greedy (used by scripts/bench_e2e.py) give generate_greedy's tokens."""
+    for p in (0, 8):
+        ids = manifest32["prompts"][p]["ids"]
+        want = model.generate_greedy(ids, 16, stop_at_eos=False)
+        got = [model.prefill_greedy(2, ids)]
+        for i in range(15):
+            got.append(model.decode_greedy([2], [len(ids) + i], [got[-1]])[0])
+        assert got == want, f"prompt {p}"
+    with pytest.raises(ValueError):
+        model.decode_greedy([2, 3], [1], [5])
+
+
+def test_gpu_memory_and_device_info(engine_module):
+    free, total = engine_module.gpu_memory_info()
+    assert 0 < free <= total
+    info = engine_module.device_info()
+    assert info["sm"] >= 75 and info["name"]
