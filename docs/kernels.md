@@ -1,6 +1,6 @@
 # TinyServe — Kernels (v0)
 
-> Status: **v0** (Day 7), updated Day 8 (KV cache). Every kernel in the engine today: what it
+> Status: **v0** (Day 7), updated Day 8 (KV cache) and Day 9 (decode attention). Every kernel in the engine today: what it
 > computes, how it is launched, the memory layout it expects, and how it is tested. Later versions
 > add the decode and FlashAttention-style kernels plus measured bandwidth (Day 10) and roofline
 > numbers (Day 19).
@@ -27,15 +27,17 @@
 embedding ─► layernorm(ln_1 of layer 0)
 for each of the 12 layers:
     GEMM qkv ─► split_qkv_cache (q out; k, v into the KV cache) ─► attention from the cache
-                                                    (scores ─► softmax ─► P·V)
+         prefill step: naive attention (scores ─► softmax ─► P·V)
+         decode step : decode_attention (one query per sequence)
     GEMM attn-proj ─► residual_bias_layernorm(ln_2)
     GEMM fc ─► bias_gelu ─► GEMM mlp-proj ─► residual_bias_layernorm(next ln_1, or ln_f)
 GEMM LM head (last position only, FP32 output)
 ```
 
-That is 2 + 12 × 11 + 1 = **at least 135 kernel launches per forward pass** (cuBLAS may use
-more than one kernel for a GEMM), whatever the number of tokens. At batch 1 each launch costs a few microseconds of overhead, which is why CUDA Graphs
-(plan §23) matter later.
+That is 2 + 12 × 11 + 1 = **at least 135 kernel launches per prefill step** and 2 + 12 × 9 + 1 =
+**at least 111 per decode step** (one attention kernel instead of three), whatever the number of
+tokens (cuBLAS may use more than one kernel for a GEMM). At batch 1 each launch costs a few
+microseconds of overhead, which is why CUDA Graphs (plan §23) matter later.
 
 ## Kernel reference
 
@@ -131,6 +133,18 @@ more than one kernel for a GEMM), whatever the number of tokens. At batch 1 each
 | Notes | Masked positions are never loaded, so cache positions ≥ Tk (stale data from a finished sequence, or never written) are never read. The cache tests fill them with NaN to prove it |
 | Tested by | `AttentionNaive.MatchesCpu` (T = 1, 5, 64), `MatchesCpuEdgeSizes` (2, 31, 32, 33, 100 and tiny heads), `FirstTokenSeesOnlyItself`, the whole-layer `Layer0.MatchesHuggingFaceBlock0`; from the cache: `AttentionNaiveCache.PrefillMatchesCpu` (T = 1 … 100), `ContinuationMatchesCpu` (start > 0, incl. T = 1 at the last position of a slot), `BitIdenticalToPlainLayout` |
 
+### `decode_attention_kernel` — one query per sequence (plan §9.7, Day 9)
+| | |
+|---|---|
+| File | `csrc/kernels/attention_decode.cu` |
+| Computes | for each sequence b and head h: `s_j = q·k_j` for the `T = seq_len[b]` cached keys of slot `seq_slot[b]`, `p = softmax(s)`, `out = Σ_j p_j·v_j`. No mask: the single query is the newest token and may see every key |
+| Launch | grid `(H, B)`, 128 threads per block (one block per head and sequence). Scores: thread t takes keys t, t+128, …, kept in shared memory (`T ≤ max_seq` floats, 4 KB at 1024). Block max / sum reductions (warp shuffles + shared memory). Output: 128/D groups of D threads split the keys; thread `(g, d)` reads `V[j][d]`, so each V row is one coalesced read; groups are added in shared memory |
+| Layout | `q, out [B, H, D]`; cache (one layer) `[num_slots][H][max_seq][D]`; `seq_slot, seq_len`: device `int32 [B]`; `D ≤ 128` |
+| Bytes moved | 2·T·D·2 per (sequence, head): all cached keys and values once. 3 MB per layer at T = 1024 |
+| Cost | O(T) per new token instead of re-running O(T²) attention over the whole sequence |
+| Measured (Day 9, RTX 3050, B = 1) | a whole decode step takes 2.4 ms at length 2 and 4.6 ms at length 1024. The extra ~2.2 ms is this kernel (~180 µs per layer at T = 1024), about 10× slower than the memory bandwidth allows: with B = 1 there are only 12 blocks for 20 SMs. Fixes to measure later: split-K "flash-decoding" (§9.7 stretch), vectorized and coalesced key loads |
+| Tested by | `DecodeAttention.MatchesCpu` (T = 1, 31, 32, 33, 500, 1023, 1024), `BatchOfDifferentLengths` (5 sequences, lengths 1 … 1024, shuffled slots), `OtherHeadDims` (D = 8, 48, 128), `RejectsUnsupportedShapes`; every unread cache entry is NaN. Model level: `test_decode.py` (decode logits vs full forward; KV-cached greedy = recompute greedy on all 10 prompts). `compute-sanitizer` racecheck / synccheck / initcheck: 0 errors |
+
 ## GEMMs (cuBLAS, plan §8.3)
 
 Not custom kernels, but they do ~all of the FLOPs, so they belong here. `csrc/runtime/gemm.cpp`,
@@ -154,7 +168,6 @@ any transposition mistake), `XW_GPT2Shapes`, `XWt_LMHeadShape`, `XWt_Fp32OutLMHe
 
 | Day | Kernel | Change |
 |---|---|---|
-| 9 | `decode_attention` | one query per sequence, reads keys/values from the cache |
 | 10 | LayerNorm, GELU, embedding | `half2` vectorization everywhere, `C` as a template parameter; before/after GB/s |
 | 11 | `argmax` | greedy sampling on the GPU (copy back 4 bytes instead of 200 KB) |
 | 15–16 | `prefill_attention` | FlashAttention-style tiled online softmax, replaces the naive path |

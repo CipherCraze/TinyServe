@@ -1,12 +1,13 @@
 // Python bindings for the TinyServe engine (pybind11). Built as the `_tinyserve` module.
 // Day 6: exposes GPT2Model so Python tests can compare it with Hugging Face directly.
-// Day 8: KV-cache slots (num_slots, forward_cached).
+// Day 8: KV-cache slots (num_slots, forward_cached). Day 9: decode steps, KV-cached generation.
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
 #include <cstring>
+#include <stdexcept>
 
 #include "tinyserve/model.h"
 
@@ -86,8 +87,33 @@ PYBIND11_MODULE(_tinyserve, m) {
             },
             py::arg("ids"),
             "Activations by name (embed, ln1_0, block_0..block_11, ln_f, logits), each [T, *].")
+        .def(
+            "decode",
+            [](GPT2Model& self, const std::vector<int>& slots, const std::vector<int>& positions,
+               const std::vector<int32_t>& tokens) {
+                if (slots.size() != positions.size() || slots.size() != tokens.size())
+                    throw std::invalid_argument(
+                        "decode: slots, positions, tokens differ in length");
+                std::vector<BatchPlan::DecodeItem> items;
+                for (size_t i = 0; i < slots.size(); ++i)
+                    items.push_back({slots[i], positions[i], tokens[i]});
+                std::vector<float> logits;
+                {
+                    py::gil_scoped_release release;
+                    logits = self.forward(BatchPlan::decode(items));
+                }
+                return to_numpy(logits, {(py::ssize_t)slots.size(), self.config().vocab_size});
+            },
+            py::arg("slots"), py::arg("positions"), py::arg("tokens"),
+            "One decode step: tokens[i] goes to position positions[i] of KV-cache slot slots[i] "
+            "and attends to that slot's positions 0..positions[i]. Returns logits [B, V].")
         .def("generate_greedy", &GPT2Model::generate_greedy, py::arg("ids"),
              py::arg("max_new_tokens"), py::arg("stop_at_eos") = true,
              py::call_guard<py::gil_scoped_release>(),
-             "Greedy decoding (recomputes the full prefix each step). Returns the new tokens.");
+             "Greedy decoding with the KV cache (one prefill, then one decode step per token). "
+             "Returns the new tokens.")
+        .def("generate_greedy_recompute", &GPT2Model::generate_greedy_recompute, py::arg("ids"),
+             py::arg("max_new_tokens"), py::arg("stop_at_eos") = true,
+             py::call_guard<py::gil_scoped_release>(),
+             "Day 6 reference: greedy decoding that re-runs the whole sequence for every token.");
 }

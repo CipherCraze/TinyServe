@@ -110,8 +110,10 @@ Transformers.
 | QKV split + KV-cache write | `csrc/kernels/qkv_split_cache.cu` | Adds bias, pre-scales q by 1/√D, writes k and v into the cache at `(slot, head, position)` |
 | Naive attention | `csrc/kernels/attention_naive.cu` | Materializes H×T×Tk scores; reads keys/values from the KV cache; kept as the reference for the fast kernels |
 | KV cache + slot allocator | `csrc/runtime/kv_cache.cpp` | One `cudaMalloc` for all layers, layout `[slot][H][max_seq][D]`; CPU free list with O(1) acquire/release; released slots are not cleared (attention never reads past a sequence's length) |
-| GPT-2 model | `csrc/runtime/model.cpp` | 12 layers as in §8.2; one preallocated arena; LM head only on the last position; **FP32 logits** (FP16 steps of 0.0625 at |logit|≈100 could turn near-ties into ties) |
-| Python bindings | `csrc/bindings/pybind_module.cpp` | `GPT2Model.forward_logits / forward_cached / forward_debug / generate_greedy`, GIL released while the GPU works |
+| Batch plan | `csrc/runtime/batch_plan.cpp` | What one step runs: flattened tokens + per-sequence (slot, start position, count). Validated on the CPU before anything reaches the GPU (duplicate slots, positions past the slot, bad token ids, ...) |
+| Decode attention | `csrc/kernels/attention_decode.cu` | One query per sequence against its cached keys/values, grid (heads × sequences); O(length) per new token |
+| GPT-2 model | `csrc/runtime/model.cpp` | 12 layers as in §8.2, driven by a `BatchPlan`; prefill steps use naive attention, decode steps use decode attention; one preallocated arena; LM head only on the last token of each sequence; **FP32 logits** (FP16 steps of 0.0625 at |logit|≈100 could turn near-ties into ties) |
+| Python bindings | `csrc/bindings/pybind_module.cpp` | `GPT2Model.forward_logits / forward_cached / decode / forward_debug / generate_greedy` (KV-cached) `/ generate_greedy_recompute` (Day 6 reference), GIL released while the GPU works |
 
 ### Accuracy (Day 6)
 

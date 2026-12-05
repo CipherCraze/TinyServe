@@ -54,6 +54,15 @@ void launch_attention_naive_cache(const half* q, const half* k_cache, const half
                                   half* out, float* scores, int slot, int start_pos, int T, int H,
                                   int D, int max_seq, cudaStream_t stream = 0);
 
+// csrc/kernels/attention_decode.cu (plan §9.7, Day 9): one query per sequence.
+// q, out: [B, H, D] (q pre-scaled by 1/sqrt(D)). Sequence b attends to positions
+// 0 .. seq_len[b]-1 of KV-cache slot seq_slot[b] (one layer: [num_slots, H, max_seq, D]).
+// seq_slot, seq_len: device int32 [B]; 1 <= seq_len[b] <= max_seq. head_dim D <= 128.
+// Throws std::invalid_argument for an unsupported D or max_seq.
+void launch_decode_attention(const half* q, const half* k_cache, const half* v_cache, half* out,
+                             const int* seq_slot, const int* seq_len, int B, int H, int D,
+                             int max_seq, cudaStream_t stream = 0);
+
 // csrc/kernels/bias_act.cu (plan §9.3). x: [rows, C] updated in place; b: [C]. C must be even.
 void launch_bias_add(half* x, const half* b, int rows, int C, cudaStream_t stream = 0);
 void launch_bias_gelu(half* x, const half* b, int rows, int C, cudaStream_t stream = 0);

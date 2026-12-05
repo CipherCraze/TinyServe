@@ -1,8 +1,9 @@
 #pragma once
-// The GPT-2 forward pass (plan §8). One sequence at a time, naive attention.
+// The GPT-2 forward pass (plan §8), driven by a BatchPlan (plan §8.1).
 // Day 8: every layer writes its keys/values into a KV-cache slot and attention reads them back
-// from there, so forward_cached() can continue a sequence where an earlier call left off.
-// Batching (Day 20) changes how tokens are fed in, not the layer structure below.
+// from there, so a sequence can be continued where an earlier call left off.
+// Day 9: decode steps (one new token per sequence) use the O(length) decode attention kernel;
+// generate_greedy = one prefill + one decode step per new token.
 
 #include <cublas_v2.h>
 
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "tinyserve/arena.h"
+#include "tinyserve/batch_plan.h"
 #include "tinyserve/config.h"
 #include "tinyserve/kv_cache.h"
 #include "tinyserve/weights.h"
@@ -30,6 +32,11 @@ public:
     int max_tokens() const { return max_tokens_; }
     const KVCache& kv_cache() const { return *kv_; }
 
+    // One step of the engine: runs every token of the plan and returns FP32 logits for the last
+    // token of each sequence, [B, V] row-major. Throws std::invalid_argument for a bad plan.
+    // Decode plans with B > 1 run through the same code; batched decode is verified on Day 20.
+    std::vector<float> forward(const BatchPlan& plan);
+
     // Runs the model on token ids (positions 0..T-1). Returns FP32 logits for the last position
     // ([V]) or, with all_positions, for every position ([T, V], row-major).
     // Uses KV-cache slot 0 as scratch: whatever was stored there is overwritten.
@@ -46,15 +53,20 @@ public:
     // "embed", "ln1_0", "block_0" ... "block_11", "ln_f" ([T, C] each) and "logits" ([T, V]).
     std::map<std::string, std::vector<float>> forward_debug(const std::vector<int32_t>& ids);
 
-    // Greedy decoding, recomputing the full prefix every step (slow but simple; Day 9 makes it
-    // fast with the KV cache). Returns only the new tokens. Stops at EOS if stop_at_eos.
-    std::vector<int32_t> generate_greedy(std::vector<int32_t> ids, int max_new_tokens,
+    // Greedy decoding with the KV cache (slot 0): one prefill, then one decode step per new
+    // token. Returns only the new tokens. Stops at EOS if stop_at_eos, or when the sequence
+    // reaches max_tokens.
+    std::vector<int32_t> generate_greedy(const std::vector<int32_t>& ids, int max_new_tokens,
                                          bool stop_at_eos = true);
+
+    // The Day 6 reference: same output, but re-runs the whole sequence for every new token.
+    std::vector<int32_t> generate_greedy_recompute(std::vector<int32_t> ids, int max_new_tokens,
+                                                   bool stop_at_eos = true);
 
 private:
     using Capture = std::map<std::string, std::vector<float>>;
-    void run(int slot, int start_pos, const std::vector<int32_t>& ids, bool all_logits,
-             Capture* capture);
+    // Returns the number of logit rows written to logits_ (all tokens if all_logits).
+    int run(const BatchPlan& plan, bool all_logits, Capture* capture);
 
     GPT2Config cfg_;
     int max_tokens_;
@@ -64,8 +76,10 @@ private:
     std::unique_ptr<KVCache> kv_;
 
     // Workspace, carved out of arena_ once in the constructor (plan §7.2).
-    // slot_ and pos_ tell the QKV split where each token's k and v go in the cache.
-    int *ids_ = nullptr, *pos_ = nullptr, *slot_ = nullptr;
+    // slot_ and pos_ tell the QKV split where each token's k and v go in the cache;
+    // seq_slot_ and seq_len_ tell decode attention where each sequence's keys/values are.
+    int *ids_ = nullptr, *pos_ = nullptr, *slot_ = nullptr, *seq_slot_ = nullptr,
+        *seq_len_ = nullptr;
     half *x_ = nullptr, *ln_ = nullptr, *qkv_ = nullptr, *q_ = nullptr, *att_ = nullptr,
          *proj_ = nullptr, *fc_ = nullptr;
     float *scores_ = nullptr, *logits_ = nullptr;

@@ -14,7 +14,7 @@ jobs:
       - run: pip3 install "cmake>=3.24" ninja
       - run: cmake -B build -G Ninja -DTINYSERVE_BUILD_PYTHON=OFF && cmake --build build -j
       # CPU-only tests. GPU tests skip themselves when no device is present.
-      - run: ./build/tinyserve_tests --gtest_filter='Safetensors*:TensorView*:*Rejects*:Scheduler*:SlotAllocator*'
+      - run: ./build/tinyserve_tests --gtest_filter='Safetensors*:TensorView*:*Rejects*:Scheduler*:SlotAllocator*:BatchPlan*'
 
   python:
     runs-on: ubuntu-latest

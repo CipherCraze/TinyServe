@@ -6,13 +6,13 @@ plan; see [design.md](design.md) for the architecture and decisions.
 
 ## Milestones
 
-> **Overall (updated 2026-12-05):** Days 0–8 done (except the GCP quota request + background reading). **Milestone 1 reached: GPT-2 runs end-to-end and matches HF.** On schedule.
-> 40/40 C++ tests + 22/22 Python tests pass. **Day 8:** KV cache in place — the forward pass writes K/V into cache slots and attention reads them back; logits bit-identical to Day 6. **Next: Day 9** — decode path (`decode_attention` kernel, prefill + N decode steps).
+> **Overall (updated 2026-12-05):** Days 0–9 done (except the GCP quota request + background reading). **Milestones 1 and 2 reached: GPT-2 matches HF; KV-cached decoding matches recompute.** On schedule.
+> 47/47 C++ tests + 28/28 Python tests pass; full re-verification of Days 0–8 done on 2026-12-05 (fresh build, CI-style no-GPU run, `compute-sanitizer` 0 errors). **Next: Day 10** — kernel fusion and vectorization (`half2`, `bench_kernels` GB/s table).
 
 | Milestone | Target day | Status |
 |---|---|---|
 | Correct forward pass matches HF | Day 6 | ✅ 2026-12-03 |
-| KV cache + decode matches recompute | Day 9 | ☐ |
+| KV cache + decode matches recompute | Day 9 | ✅ 2026-12-05 |
 | First profiling + baseline numbers | Day 13 | ☐ |
 | Tiled prefill attention passes all lengths | Day 15 | ☐ |
 | Matmul experiment table | Day 18 | ☐ |
@@ -103,11 +103,13 @@ Days 7, 14, 21 and 28 are buffer/write-up days.
 > **Status (2026-12-05):** ✅ done — logits **bit-identical** to Day 6 on all 10 prompts (and identical greedy tokens). Feeding a prompt in chunks / one token at a time through the cache matches the one-pass logits within FP16 noise (max |diff| ≤ 0.45, same size as PyTorch's own FP16-vs-FP32 error); a slot holding the wrong history is off by ~12. 40/40 C++ + 22/22 Python tests pass (3/3 repeat runs); `compute-sanitizer` memcheck: 0 errors.
 
 **Day 9: Decode path**
-- [ ] `BatchPlan` for decode (one token, position = cur_len).
-- [ ] `decode_attention` kernel (§9.7) plus a test vs CPU for T ∈ {1, 31, 32, 33, 500, 1023}.
-- [ ] Generation loop: one prefill, then N decode steps.
+- [x] `BatchPlan` for decode (one token, position = cur_len). *(`batch_plan.h/.cpp` as in §8.1, with `prefill()` / `decode()` builders and `validate_plan()` (duplicate slots, positions past the slot, bad ids, inconsistent offsets): CPU-only `BatchPlan.*` tests, added to CI; the model now runs any plan via `GPT2Model::forward(plan)`)*
+- [x] `decode_attention` kernel (§9.7) plus a test vs CPU for T ∈ {1, 31, 32, 33, 500, 1023}. *(✅ those + 1024, a batch of 5 sequences with different lengths/slots, head dims 8/48/128; unread cache = NaN; sanitizer racecheck/synccheck/initcheck/memcheck: 0 errors)*
+- [x] Generation loop: one prefill, then N decode steps. *(`generate_greedy` now KV-cached; the Day 6 loop is kept as `generate_greedy_recompute`)*
 
 **Done when:** KV-cached greedy output exactly matches the Day 6 recompute output on all 10 prompts.
+> **Status (2026-12-05):** ✅ done — identical tokens on **all 10/10** prompts (32 tokens each; also at 200 and 500 tokens). Still 9/10 vs HF FP32 (p8 near-tie, as on Day 6). Each decode step's logits match a full forward pass within FP16 noise. 47/47 C++ + 28/28 Python tests pass (3/3 repeat runs).
+> Speed (local RTX 3050, rough; real numbers on Day 12–13): KV cache vs recompute 1.1× faster at 32 new tokens, 2.2× at 200, **4.1× at 500**. A decode step costs 2.4 ms at length 2 but 4.6 ms at length 1024: decode attention with B = 1 (12 blocks) is ~10× below memory bandwidth → profile on Day 12, split-K decode later.
 
 **Day 10: Kernel fusion and vectorization**
 - [ ] `half2` loads in LayerNorm, GELU and embedding; template on C.
