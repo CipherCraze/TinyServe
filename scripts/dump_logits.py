@@ -54,8 +54,10 @@ def main(out: str) -> None:
     p = np.exp(logits - logits.max(1, keepdims=True))
     p /= p.sum(1, keepdims=True)
     nucleus = (np.cumsum(-np.sort(-p, axis=1), axis=1) < 0.9).sum(1) + 1
-    print(f"wrote {out}: {logits.shape}; top-p 0.9 nucleus size median {int(np.median(nucleus))}, "
-          f"max {nucleus.max()}")
+    print(
+        f"wrote {out}: {logits.shape}; top-p 0.9 nucleus size median {int(np.median(nucleus))}, "
+        f"max {nucleus.max()}"
+    )
 
 
 if __name__ == "__main__":

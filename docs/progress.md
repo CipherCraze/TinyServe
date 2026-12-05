@@ -6,8 +6,8 @@ plan; see [design.md](design.md) for the architecture and decisions.
 
 ## Milestones
 
-> **Overall (updated 2026-12-05):** Days 0–11 done (except the GCP quota request + background reading). **Milestones 1 and 2 reached: GPT-2 matches HF; KV-cached decoding matches recompute.** On schedule.
-> 63/63 C++ tests + 35/35 Python tests pass. **Day 11:** LM head on last tokens only, GPU argmax (3–34× faster), seeded temperature/top-k/top-p sampling (`results/sampling.md`). **Next: Day 12** — first profiling pass (NVTX ranges, `nsys` timeline of batch-1 decode, launches per token, baseline tok/s).
+> **Overall (updated 2026-12-05):** Days 0–12 done (except the GCP quota request + background reading). **Milestones 1 and 2 reached: GPT-2 matches HF; KV-cached decoding matches recompute.** On schedule.
+> 63/63 C++ tests + 35/35 Python tests pass. **Day 12:** first profile (`docs/profiling.md`): baseline 391 tokens/s batch-1 decode, 136 launches/token, GPU idle 17%; prefill is 85% naive attention. **Next: Day 13** — HF baseline + first comparison table (`bench_hf_baseline.py`, `bench_e2e.py`, `docs/benchmarks.md`).
 
 | Milestone | Target day | Status |
 |---|---|---|
@@ -130,11 +130,13 @@ Days 7, 14, 21 and 28 are buffer/write-up days.
 > CPU sampling cost at B = 32 (plan §11 question, real GPT-2 logits): 7–9 ms with top-k, 14–19 ms temperature only, 43–47 ms top-p only → would dominate a batched decode step; the case for GPU sampling (stretch). Fixed on the way, each measured: denormal `exp()` results (5× faster temperature sampling), recomputed weights, heap selection instead of `nth_element` (3× faster top-k). Details: `results/sampling.md`.
 
 **Day 12: First profiling pass**
-- [ ] NVTX ranges per layer and phase.
-- [ ] `nsys` timeline for batch-1 decode; count kernel launches per token; measure GPU idle %.
-- [ ] Record baseline batch-1 decode tok/s.
+- [x] NVTX ranges per layer and phase. *(`nvtx.h` RAII helper, NVTX 3 header-only; ranges per step (prefill/decode), metadata upload, embedding, each layer with attention + mlp inside, lm_head, wait for GPU, argmax; no measurable cost without a profiler; `-DTINYSERVE_NVTX=OFF` removes them)*
+- [x] `nsys` timeline for batch-1 decode; count kernel launches per token; measure GPU idle %. *(new `generate_cli` (plan §15.1) + `scripts/analyze_nsys.py`: **136 kernel launches per token, GPU idle 17%** (~420 µs/token: ~250 µs from ~150 gaps of ~1.6 µs between kernels, ~94 µs from two syncs around argmax, ~30 µs from 5 metadata uploads). Also a 512-token prefill profile)*
+- [x] Record baseline batch-1 decode tok/s. *(**391 tokens/s** (2.56 ms/token) at short context, down to 237 tokens/s at ~900 tokens; time to first token 2.6 ms (16 tokens) to 128 ms (896); `results/baseline_b1.csv`)*
 
 **Done when:** `docs/profiling.md` has the first timeline screenshot and a "top 5 kernels" table.
+> **Status (2026-12-05):** ✅ done — `docs/profiling.md` with timeline images of a decode step and a 512-token prefill (rendered from the profile data by `analyze_nsys.py`; the `.nsys-rep` files open in the Nsight Systems GUI for a live screenshot) and top-5 kernel tables for decode and prefill.
+> Findings: decode is weight-bandwidth-bound: the GEMMs + LM head stream the 247 MB of weights at 91% of copy speed (ceiling ≈ 600 tokens/s; we are at 65% of it) → batching (Day 20) is the big lever; the LM head alone is 23% of a decode step. Prefill at T = 512 is **85% naive attention** (`attn_scores` alone 73%) → Days 15–16. The remaining 17% GPU idle in decode is mostly per-kernel launch gaps → CUDA Graphs candidate (Day 26). cuBLAS split-K adds 24 kernels + 12 memsets per token at M = 1.
 
 **Day 13: HF baseline and first comparison**
 - [ ] `scripts/bench_hf_baseline.py` and `scripts/bench_e2e.py` (same prompts and settings).

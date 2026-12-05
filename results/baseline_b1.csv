@@ -1,0 +1,9 @@
+# Day 12 baseline: batch-1 greedy generation, build/generate_cli --prompt-len N --max-tokens 64 --no-eos --repeat 5 (median)
+# GPU: NVIDIA GeForce RTX 3050 6GB Laptop GPU (Windows, no profiler attached)
+prompt_len,ttft_ms,decode_ms_per_token,decode_tokens_per_s
+16,2.55,2.56,390.8
+128,5.36,2.57,389.6
+256,14.30,2.84,352.3
+512,44.92,3.40,293.7
+768,96.00,3.92,254.8
+896,128.08,4.21,237.4

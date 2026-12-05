@@ -14,9 +14,14 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(TINYSERVE_BUILD_TESTS "Build tests" ON)
 option(TINYSERVE_BUILD_PYTHON "Build pybind11 module" ON)
+option(TINYSERVE_NVTX "NVTX ranges for Nsight Systems (near-zero cost without a profiler)" ON)
 
 if(MSVC)
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+endif()
+if(WIN32)
+  # <windows.h> (pulled in by NVTX) otherwise defines min/max macros that break std::min/max.
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
 find_package(CUDAToolkit REQUIRED)
@@ -36,6 +41,15 @@ set_target_properties(tinyserve_core PROPERTIES
 target_compile_options(tinyserve_core PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math -lineinfo --expt-relaxed-constexpr>)
 # -lineinfo lets Nsight Compute map hot spots back to source lines.
+if(TINYSERVE_NVTX)
+  # NVTX 3 is header-only (CUDA include dir); on Linux it needs libdl to find the profiler.
+  target_compile_definitions(tinyserve_core PUBLIC TINYSERVE_NVTX)
+  if(TARGET CUDA::nvtx3)
+    target_link_libraries(tinyserve_core PUBLIC CUDA::nvtx3)
+  else()
+    target_link_libraries(tinyserve_core PUBLIC ${CMAKE_DL_LIBS})
+  endif()
+endif()
 
 # ---- Tools ---------------------------------------------------------------
 # Each tool is added only once its source file exists, so the build works at
