@@ -29,12 +29,6 @@ void upload(T* dst, const std::vector<T>& src) {
     CUDA_CHECK(cudaMemcpy(dst, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice));
 }
 
-// Greedy = pick the highest logit (the first one on an exact tie, like torch.argmax).
-// CPU for now; the GPU argmax kernel comes on Day 11.
-int32_t argmax(const std::vector<float>& logits) {
-    return static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
-}
-
 }  // namespace
 
 GPT2Model::GPT2Model(const std::string& weights_path, int max_tokens, int num_slots)
@@ -57,7 +51,8 @@ GPT2Model::GPT2Model(const std::string& weights_path, int max_tokens, int num_sl
                  V = cfg_.vocab_size;
     const size_t S = num_slots;
     const size_t bytes = 3 * N * sizeof(int)          // ids, pos, slot (per token)
-                         + 2 * S * sizeof(int)        // seq_slot, seq_len (per sequence)
+                         + 4 * S * sizeof(int)        // seq_slot, seq_len, last_idx, next_tok
+                         + S * C * sizeof(half)       // last_hidden (gathered LM-head input)
                          + 5 * N * C * sizeof(half)   // x, ln, q, att, proj
                          + N * 3 * C * sizeof(half)   // qkv
                          + N * F * sizeof(half)       // fc
@@ -71,6 +66,9 @@ GPT2Model::GPT2Model(const std::string& weights_path, int max_tokens, int num_sl
     slot_ = static_cast<int*>(arena_->alloc(N * sizeof(int)));
     seq_slot_ = static_cast<int*>(arena_->alloc(S * sizeof(int)));
     seq_len_ = static_cast<int*>(arena_->alloc(S * sizeof(int)));
+    last_idx_ = static_cast<int*>(arena_->alloc(S * sizeof(int)));
+    next_tok_ = static_cast<int*>(arena_->alloc(S * sizeof(int)));
+    last_hidden_ = halfs(S * C);
     x_ = halfs(N * C);
     ln_ = halfs(N * C);
     qkv_ = halfs(N * 3 * C);
@@ -156,14 +154,20 @@ int GPT2Model::run(const BatchPlan& plan, bool all_logits, Capture* capture) {
     }
     keep("ln_f", ln_, (size_t)T * C);
 
-    // LM head (tied weights): logits = ln_f(x) · wteᵀ. Normally only each sequence's LAST token
-    // needs logits: for a T-token prompt that is T times less work (plan §8.2). In a decode step
-    // every token is the last of its sequence, so all B rows are computed.
+    // LM head (tied weights): logits = ln_f(x) · wteᵀ. Only each sequence's LAST token needs
+    // logits, so those B rows are gathered first (plan §8.2): for a T-token prompt the LM head
+    // does T times less work. In a decode step every token is already the last of its sequence.
+    // (Padding V to 50304 was measured on Day 11 and does not help at these few rows.)
     int rows = T;
     const half* lm_in = ln_;
-    if (!all_logits && plan.is_prefill) {
-        rows = 1;
-        lm_in = ln_ + (size_t)(T - 1) * C;
+    if (!all_logits && T != B) {
+        std::vector<int32_t> last(B);
+        for (int i = 0; i < B; ++i)
+            last[i] = plan.seqs[i].token_offset + plan.seqs[i].num_tokens - 1;
+        upload(last_idx_, last);
+        launch_gather_rows(ln_, last_idx_, last_hidden_, B, C);
+        rows = B;
+        lm_in = last_hidden_;
     }
     gemm_x_wT(cublas_, lm_in, w_.wte, logits_, rows, C, V);
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -173,6 +177,14 @@ int GPT2Model::run(const BatchPlan& plan, bool all_logits, Capture* capture) {
 std::vector<float> GPT2Model::forward(const BatchPlan& plan) {
     const int rows = run(plan, /*all_logits=*/false, nullptr);
     return download_float(logits_, (size_t)rows * cfg_.vocab_size);
+}
+
+std::vector<int32_t> GPT2Model::forward_greedy(const BatchPlan& plan) {
+    const int rows = run(plan, /*all_logits=*/false, nullptr);
+    launch_argmax(logits_, rows, cfg_.vocab_size, next_tok_);
+    std::vector<int32_t> next(rows);  // B int32s instead of B x 50257 floats
+    CUDA_CHECK(cudaMemcpy(next.data(), next_tok_, rows * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    return next;
 }
 
 std::vector<float> GPT2Model::forward_logits(const std::vector<int32_t>& ids, bool all_positions) {
@@ -193,20 +205,29 @@ std::map<std::string, std::vector<float>> GPT2Model::forward_debug(
     return capture;
 }
 
-// Day 9: KV-cached greedy decoding. The prompt runs once (prefill); after that each step feeds
-// only the newest token, which reads all earlier keys/values from the cache. Same stopping rules
-// as generate_greedy_recompute, so the two must produce the same tokens.
-std::vector<int32_t> GPT2Model::generate_greedy(const std::vector<int32_t>& ids, int max_new_tokens,
-                                                bool stop_at_eos) {
+// KV-cached generation (Day 9). The prompt runs once (prefill); after that each step feeds
+// only the newest token, which reads all earlier keys/values from the cache. Greedy steps pick
+// the token on the GPU (Day 11) and copy back 4 bytes; sampling copies the logits row and draws
+// on the CPU with a Sampler seeded from params.seed. Same stopping rules as
+// generate_greedy_recompute.
+std::vector<int32_t> GPT2Model::generate(const std::vector<int32_t>& ids, int max_new_tokens,
+                                         const SamplingParams& params, bool stop_at_eos) {
+    Sampler sampler(params);  // validates params before any GPU work
     constexpr int kSlot = 0;
     std::vector<int32_t> out;
     int len = static_cast<int>(ids.size());  // tokens in the sequence so far
     for (int step = 0; step < max_new_tokens && len < max_tokens_; ++step) {
-        std::vector<float> logits =
-            (step == 0) ? forward(BatchPlan::prefill(kSlot, 0, ids))
-                        // The newest token is at position len - 1; its k/v are not cached yet.
-                        : forward(BatchPlan::decode({{kSlot, len - 1, out.back()}}));
-        const int32_t next = argmax(logits);
+        const BatchPlan plan = (step == 0)
+                                   ? BatchPlan::prefill(kSlot, 0, ids)
+                                   // The newest token is at position len - 1, not cached yet.
+                                   : BatchPlan::decode({{kSlot, len - 1, out.back()}});
+        int32_t next;
+        if (params.greedy()) {
+            next = forward_greedy(plan)[0];
+        } else {
+            const std::vector<float> logits = forward(plan);
+            next = sampler.sample(logits.data(), cfg_.vocab_size);
+        }
         out.push_back(next);
         ++len;
         if (stop_at_eos && next == cfg_.eos_token) break;
@@ -214,12 +235,21 @@ std::vector<int32_t> GPT2Model::generate_greedy(const std::vector<int32_t>& ids,
     return out;
 }
 
+std::vector<int32_t> GPT2Model::generate_greedy(const std::vector<int32_t>& ids, int max_new_tokens,
+                                                bool stop_at_eos) {
+    SamplingParams greedy;
+    greedy.temperature = 0.f;
+    return generate(ids, max_new_tokens, greedy, stop_at_eos);
+}
+
 // Day 6 version, kept as the reference: re-runs the whole sequence for every new token.
 std::vector<int32_t> GPT2Model::generate_greedy_recompute(std::vector<int32_t> ids,
                                                           int max_new_tokens, bool stop_at_eos) {
     std::vector<int32_t> out;
     for (int step = 0; step < max_new_tokens && (int)ids.size() < max_tokens_; ++step) {
-        const int32_t next = argmax(forward_logits(ids));
+        // CPU argmax on purpose: an independent check of the GPU argmax used by generate().
+        const std::vector<float> logits = forward_logits(ids);
+        const int32_t next = argmax_cpu(logits.data(), cfg_.vocab_size);
         out.push_back(next);
         ids.push_back(next);
         if (stop_at_eos && next == cfg_.eos_token) break;

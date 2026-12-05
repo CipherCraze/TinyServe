@@ -34,8 +34,9 @@ def main(paths: list[str]) -> None:
             if r is None:
                 cells += ["-", "-"]
                 continue
-            # GB/s means nothing for a single token (pure launch latency).
-            gbs = "-" if key[1] == "N=1" else f"{float(r['gbs']):.0f}"
+            # GB/s means nothing for a single token (pure launch latency) or CPU work (bytes 0).
+            no_gbs = key[1] == "N=1" or float(r["bytes"]) == 0
+            gbs = "-" if no_gbs else f"{float(r['gbs']):.0f}"
             cells += [f"{float(r['time_us']):.1f}", gbs]
         last = runs[-1][1].get(key)
         speedup = float(first[key]["time_us"]) / float(last["time_us"]) if last else float("nan")

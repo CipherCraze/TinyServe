@@ -114,7 +114,9 @@ Transformers.
 | Decode attention | `csrc/kernels/attention_decode.cu` | One query per sequence against its cached keys/values, grid (heads × sequences); O(length) per new token |
 | GPT-2 model | `csrc/runtime/model.cpp` | 12 layers as in §8.2, driven by a `BatchPlan`; prefill steps use naive attention, decode steps use decode attention; one preallocated arena; LM head only on the last token of each sequence; **FP32 logits** (FP16 steps of 0.0625 at |logit|≈100 could turn near-ties into ties) |
 | Kernel benchmarks | `csrc/tools/bench_kernels.cu`, `scripts/bench_table.py` | Time + achieved GB/s per kernel vs a device-to-device copy; before/after tables in `results/` |
-| Python bindings | `csrc/bindings/pybind_module.cpp` | `GPT2Model.forward_logits / forward_cached / decode / forward_debug / generate_greedy` (KV-cached) `/ generate_greedy_recompute` (Day 6 reference), GIL released while the GPU works |
+| LM head, argmax | `csrc/kernels/sampling.cu` | Gathers each sequence's last token before the LM head; greedy argmax on the GPU (copies back B int32s). Vocab padding to 50,304 measured and not adopted (no gain at ≤ 32 rows, `results/sampling.md`) |
+| Sampler | `csrc/runtime/sampler.cpp` | CPU temperature / top-k / top-p (HF order), per-request seed, reproducible across compilers (`mt19937_64` + own uniform, ties by token id). Heap-based top-m selection, denormal-free weights |
+| Python bindings | `csrc/bindings/pybind_module.cpp` | `GPT2Model.forward_logits / forward_cached / decode / forward_debug / generate` (sampling) `/ generate_greedy` (KV-cached) `/ generate_greedy_recompute` (Day 6 reference), GIL released while the GPU works |
 
 ### Accuracy (Day 6)
 

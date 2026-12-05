@@ -1,7 +1,7 @@
 # TinyServe — Kernels (v0)
 
-> Status: **v0** (Day 7), updated Day 8 (KV cache), Day 9 (decode attention) and Day 10
-> (vectorized LayerNorm, measured bandwidth). Every kernel in the engine today: what it
+> Status: **v0** (Day 7), updated Day 8 (KV cache), Day 9 (decode attention), Day 10
+> (vectorized LayerNorm, measured bandwidth) and Day 11 (gather, argmax). Every kernel in the engine today: what it
 > computes, how it is launched, the memory layout it expects, and how it is tested. Later versions
 > add the decode and FlashAttention-style kernels plus measured bandwidth (Day 10) and roofline
 > numbers (Day 19).
@@ -44,12 +44,14 @@ for each of the 12 layers:
          decode step : decode_attention (one query per sequence)
     GEMM attn-proj ─► residual_bias_layernorm(ln_2)
     GEMM fc ─► bias_gelu ─► GEMM mlp-proj ─► residual_bias_layernorm(next ln_1, or ln_f)
-GEMM LM head (last position only, FP32 output)
+gather_rows (each sequence's last token; prefill only) ─► GEMM LM head (FP32 output)
+─► argmax (greedy) or copy logits to the CPU sampler
 ```
 
-That is 2 + 12 × 11 + 1 = **at least 135 kernel launches per prefill step** and 2 + 12 × 9 + 1 =
-**at least 111 per decode step** (one attention kernel instead of three), whatever the number of
-tokens (cuBLAS may use more than one kernel for a GEMM). At batch 1 each launch costs a few
+That is 2 + 12 × 11 + 1 + 2 = **at least 137 kernel launches per greedy prefill step** (the last
+two are the gather and the argmax) and 2 + 12 × 9 + 1 + 1 = **at least 112 per greedy decode
+step** (one attention kernel instead of three, no gather), whatever the number of tokens (cuBLAS
+may use more than one kernel for a GEMM). At batch 1 each launch costs a few
 microseconds of overhead, which is why CUDA Graphs (plan §23) matter later.
 
 ## Kernel reference
@@ -161,6 +163,25 @@ microseconds of overhead, which is why CUDA Graphs (plan §23) matter later.
 | Measured (Day 9, RTX 3050, B = 1) | a whole decode step takes 2.4 ms at length 2 and 4.6 ms at length 1024. The extra ~2.2 ms is this kernel (~180 µs per layer at T = 1024), about 10× slower than the memory bandwidth allows: with B = 1 there are only 12 blocks for 20 SMs. Fixes to measure later: split-K "flash-decoding" (§9.7 stretch), vectorized and coalesced key loads |
 | Tested by | `DecodeAttention.MatchesCpu` (T = 1, 31, 32, 33, 500, 1023, 1024), `BatchOfDifferentLengths` (5 sequences, lengths 1 … 1024, shuffled slots), `OtherHeadDims` (D = 8, 48, 128), `RejectsUnsupportedShapes`; every unread cache entry is NaN. Model level: `test_decode.py` (decode logits vs full forward; KV-cached greedy = recompute greedy on all 10 prompts). `compute-sanitizer` racecheck / synccheck / initcheck: 0 errors |
 
+### `gather_rows_kernel` — last token of each sequence (plan §8.2, Day 11)
+| | |
+|---|---|
+| File | `csrc/kernels/sampling.cu` |
+| Computes | `dst[b, :] = src[idx[b], :]` with `idx[b]` = the last token of sequence b in the step |
+| Launch | one thread per `half2` (B·C/2 threads), 256 per block |
+| Why | the LM head then runs on B rows instead of every prompt token: 486 µs instead of 3,235 µs for a 512-token prompt. Decode steps skip it (every token is already the last of its sequence) |
+| Tested by | `GatherRows.CopiesTheChosenRows`; model level through every prefill test (`test_forward_logits_matches_debug` compares the gathered row with the all-positions LM head) |
+
+### `argmax_kernel` — greedy next token (plan §9.9, Day 11)
+| | |
+|---|---|
+| File | `csrc/kernels/sampling.cu` |
+| Computes | `out[b]` = index of the largest logit in row b of `logits [B, V]` (FP32); exact ties → lowest index, like `torch.argmax`; a row of all −inf → 0 |
+| Launch | one 512-thread block per row: strided scan keeping (max, index), warp-shuffle reduction of the pair, then across the 16 warps through shared memory |
+| Bytes moved | B·V·4 read, B·4 written; only B int32s are copied back to the CPU instead of B × 200 KB |
+| Measured | GPU argmax + copy: 43 µs (B = 1), 99 µs (B = 32) vs 130 µs / 3.3 ms for copying the logits and scanning on the CPU (`results/sampling.md`) |
+| Tested by | `Argmax.MatchesCpu` (V = 1 … 50,257), `TiesEdgesAndInfinities`, `RejectsEmptyVocab`; model level: KV-cached greedy (GPU argmax) = recompute reference (CPU argmax) on all 10 prompts. Sanitizer racecheck/synccheck/initcheck: 0 errors |
+
 ## GEMMs (cuBLAS, plan §8.3)
 
 Not custom kernels, but they do ~all of the FLOPs, so they belong here. `csrc/runtime/gemm.cpp`,
@@ -184,6 +205,5 @@ any transposition mistake), `XW_GPT2Shapes`, `XWt_LMHeadShape`, `XWt_Fp32OutLMHe
 
 | Day | Kernel | Change |
 |---|---|---|
-| 11 | `argmax` | greedy sampling on the GPU (copy back 4 bytes instead of 200 KB) |
 | 15–16 | `prefill_attention` | FlashAttention-style tiled online softmax, replaces the naive path |
 | 17–18 | `matmul_custom` | K1 naive → K5 register-blocked (→ K6 tensor cores), benchmarked against cuBLAS |

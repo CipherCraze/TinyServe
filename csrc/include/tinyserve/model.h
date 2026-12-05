@@ -4,6 +4,7 @@
 // from there, so a sequence can be continued where an earlier call left off.
 // Day 9: decode steps (one new token per sequence) use the O(length) decode attention kernel;
 // generate_greedy = one prefill + one decode step per new token.
+// Day 11: LM head only on each sequence's last token (gather), GPU argmax, CPU sampling.
 
 #include <cublas_v2.h>
 
@@ -17,6 +18,7 @@
 #include "tinyserve/batch_plan.h"
 #include "tinyserve/config.h"
 #include "tinyserve/kv_cache.h"
+#include "tinyserve/sampler.h"
 #include "tinyserve/weights.h"
 
 class GPT2Model {
@@ -37,6 +39,10 @@ public:
     // Decode plans with B > 1 run through the same code; batched decode is verified on Day 20.
     std::vector<float> forward(const BatchPlan& plan);
 
+    // Same step, but returns the greedy next token of each sequence ([B]), chosen on the GPU:
+    // only B int32s are copied back instead of B x V floats.
+    std::vector<int32_t> forward_greedy(const BatchPlan& plan);
+
     // Runs the model on token ids (positions 0..T-1). Returns FP32 logits for the last position
     // ([V]) or, with all_positions, for every position ([T, V], row-major).
     // Uses KV-cache slot 0 as scratch: whatever was stored there is overwritten.
@@ -53,9 +59,14 @@ public:
     // "embed", "ln1_0", "block_0" ... "block_11", "ln_f" ([T, C] each) and "logits" ([T, V]).
     std::map<std::string, std::vector<float>> forward_debug(const std::vector<int32_t>& ids);
 
-    // Greedy decoding with the KV cache (slot 0): one prefill, then one decode step per new
-    // token. Returns only the new tokens. Stops at EOS if stop_at_eos, or when the sequence
-    // reaches max_tokens.
+    // Generation with the KV cache (slot 0): one prefill, then one decode step per new token.
+    // temperature 0 = greedy on the GPU; otherwise temperature / top-k / top-p sampling on the
+    // CPU, reproducible for a given params.seed. Returns only the new tokens. Stops at EOS if
+    // stop_at_eos, or when the sequence reaches max_tokens. Throws on invalid params.
+    std::vector<int32_t> generate(const std::vector<int32_t>& ids, int max_new_tokens,
+                                  const SamplingParams& params, bool stop_at_eos = true);
+
+    // generate() with temperature 0.
     std::vector<int32_t> generate_greedy(const std::vector<int32_t>& ids, int max_new_tokens,
                                          bool stop_at_eos = true);
 
@@ -78,8 +89,11 @@ private:
     // Workspace, carved out of arena_ once in the constructor (plan §7.2).
     // slot_ and pos_ tell the QKV split where each token's k and v go in the cache;
     // seq_slot_ and seq_len_ tell decode attention where each sequence's keys/values are.
+    // last_idx_ / last_hidden_: each sequence's last token, gathered for the LM head;
+    // next_tok_: GPU argmax output.
     int *ids_ = nullptr, *pos_ = nullptr, *slot_ = nullptr, *seq_slot_ = nullptr,
-        *seq_len_ = nullptr;
+        *seq_len_ = nullptr, *last_idx_ = nullptr, *next_tok_ = nullptr;
+    half* last_hidden_ = nullptr;
     half *x_ = nullptr, *ln_ = nullptr, *qkv_ = nullptr, *q_ = nullptr, *att_ = nullptr,
          *proj_ = nullptr, *fc_ = nullptr;
     float *scores_ = nullptr, *logits_ = nullptr;

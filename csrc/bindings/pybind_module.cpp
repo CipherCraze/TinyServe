@@ -1,6 +1,7 @@
 // Python bindings for the TinyServe engine (pybind11). Built as the `_tinyserve` module.
 // Day 6: exposes GPT2Model so Python tests can compare it with Hugging Face directly.
 // Day 8: KV-cache slots (num_slots, forward_cached). Day 9: decode steps, KV-cached generation.
+// Day 11: sampling (temperature / top-k / top-p, seeded).
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -107,6 +108,24 @@ PYBIND11_MODULE(_tinyserve, m) {
             py::arg("slots"), py::arg("positions"), py::arg("tokens"),
             "One decode step: tokens[i] goes to position positions[i] of KV-cache slot slots[i] "
             "and attends to that slot's positions 0..positions[i]. Returns logits [B, V].")
+        .def(
+            "generate",
+            [](GPT2Model& self, const std::vector<int32_t>& ids, int max_new_tokens,
+               float temperature, int top_k, float top_p, uint64_t seed, bool stop_at_eos) {
+                SamplingParams p;
+                p.temperature = temperature;
+                p.top_k = top_k;
+                p.top_p = top_p;
+                p.seed = seed;
+                py::gil_scoped_release release;
+                return self.generate(ids, max_new_tokens, p, stop_at_eos);
+            },
+            py::arg("ids"), py::arg("max_new_tokens"), py::arg("temperature") = 1.0f,
+            py::arg("top_k") = 0, py::arg("top_p") = 1.0f, py::arg("seed") = 0,
+            py::arg("stop_at_eos") = true,
+            "KV-cached generation. temperature=0 is greedy (GPU argmax); otherwise sample from "
+            "softmax(logits/temperature) limited by top_k (0 = off) and top_p (1 = off). The same "
+            "seed gives the same tokens. Returns the new tokens.")
         .def("generate_greedy", &GPT2Model::generate_greedy, py::arg("ids"),
              py::arg("max_new_tokens"), py::arg("stop_at_eos") = true,
              py::call_guard<py::gil_scoped_release>(),

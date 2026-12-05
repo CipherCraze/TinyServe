@@ -11,9 +11,12 @@
 // N = 512 (a long prompt; partly served from L2, so it can beat "peak") and N = 1 (one decode
 // token: pure launch/latency cost, GB/s is meaningless there and not printed).
 //
-// Usage: bench_kernels [--csv results/file.csv] [--label name]
+// Usage: bench_kernels [--csv results/file.csv] [--label name] [--logits file]
+//   --logits: raw float32 [rows, 50257] real logits for the CPU sampling timings (synthetic
+//             N(0, 3) logits otherwise, which are much flatter than GPT-2's: a worst case).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -23,7 +26,9 @@
 #include <vector>
 
 #include "tinyserve/cuda_utils.h"
+#include "tinyserve/gemm.h"
 #include "tinyserve/kernels.h"
+#include "tinyserve/sampler.h"
 
 namespace {
 
@@ -49,6 +54,26 @@ double time_us(const std::function<void()>& fn) {
         t.tic();
         for (int i = 0; i < iters; ++i) fn();
         samples.push_back(1000.0 * t.toc_ms() / iters);
+    }
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
+}
+
+// Same, measured with the CPU clock: for work that runs (partly) on the CPU, like sampling.
+double time_wall_us(const std::function<void()>& fn) {
+    using clk = std::chrono::steady_clock;
+    for (int i = 0; i < 5; ++i) fn();
+    auto t0 = clk::now();
+    fn();
+    const double one_us =
+        std::max(1.0, std::chrono::duration<double, std::micro>(clk::now() - t0).count());
+    const int iters = std::clamp(static_cast<int>(20000.0 / one_us), 3, 2000);  // ~20 ms
+    std::vector<double> samples;
+    for (int rep = 0; rep < 9; ++rep) {
+        t0 = clk::now();
+        for (int i = 0; i < iters; ++i) fn();
+        samples.push_back(std::chrono::duration<double, std::micro>(clk::now() - t0).count() /
+                          iters);
     }
     std::sort(samples.begin(), samples.end());
     return samples[samples.size() / 2];
@@ -82,12 +107,14 @@ double peak_gbs() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string csv, label = "current";
+    std::string csv, label = "current", logits_file;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--csv") && i + 1 < argc)
             csv = argv[++i];
         else if (!std::strcmp(argv[i], "--label") && i + 1 < argc)
             label = argv[++i];
+        else if (!std::strcmp(argv[i], "--logits") && i + 1 < argc)
+            logits_file = argv[++i];
     }
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
@@ -98,12 +125,12 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
     const double peak = peak_gbs();
 
-    const int NMAX = 8192, V = 50257, MAX_SEQ = 1024, SLOTS = 32;
+    const int NMAX = 8192, V = 50257, V_PAD = 50304, MAX_SEQ = 1024, SLOTS = 32;
     // Buffers big enough for the largest shape.
     half *x = dalloc<half>((size_t)NMAX * C), *delta = dalloc<half>((size_t)NMAX * C),
          *ln = dalloc<half>((size_t)NMAX * C), *fc = dalloc<half>((size_t)NMAX * F),
          *qkv = dalloc<half>((size_t)NMAX * 3 * C), *q = dalloc<half>((size_t)NMAX * C),
-         *wte = dalloc<half>((size_t)V * C), *wpe = dalloc<half>((size_t)MAX_SEQ * C),
+         *wte = dalloc<half>((size_t)V_PAD * C), *wpe = dalloc<half>((size_t)MAX_SEQ * C),
          *g = dalloc<half>(C), *b = dalloc<half>(C), *bias = dalloc<half>(3 * C),
          *bfc = dalloc<half>(F);
     const size_t cache_n = (size_t)SLOTS * H * MAX_SEQ * D;
@@ -117,7 +144,7 @@ int main(int argc, char** argv) {
     fill(delta, (size_t)NMAX * C, 0.f, 2);  // zeros: the in-place residual add stays bounded
     fill(fc, (size_t)NMAX * F, 1.f, 3);
     fill(qkv, (size_t)NMAX * 3 * C, 1.f, 4);
-    fill(wte, (size_t)V * C, 0.1f, 5);
+    fill(wte, (size_t)V_PAD * C, 0.1f, 5);
     fill(wpe, (size_t)MAX_SEQ * C, 0.1f, 6);
     fill(g, C, 1.f, 7);
     fill(b, C, 0.1f, 8);
@@ -181,6 +208,89 @@ int main(int argc, char** argv) {
             [&] { launch_decode_attention(q, kc, vc, att, seq_slot, seq_len, B, H, D, MAX_SEQ); });
     }
 
+    // LM head (cuBLAS): logits[M, V] = hidden[M, 768] · wteᵀ, FP32 output, at the real vocab size
+    // and padded to 50304 = 786 × 64 (plan §8.3 note: odd sizes can be slower on tensor cores).
+    // Bytes: the whole wte (read once) + hidden + logits. At small M this is a memory-bound
+    // matrix-vector product, so GB/s is the right measure there.
+    {
+        cublasHandle_t cublas;
+        CUBLAS_CHECK(cublasCreate(&cublas));
+        float* logits = dalloc<float>((size_t)512 * V_PAD);
+        for (int M : {1, 8, 32, 128, 512})
+            for (int VV : {V, V_PAD})
+                add("lm_head (V=" + std::to_string(VV) + ")", "M=" + std::to_string(M),
+                    (double)VV * C * h2 + (double)M * C * h2 + 4.0 * M * VV,
+                    [&] { gemm_x_wT(cublas, x, wte, logits, M, C, VV); });
+        cublasDestroy(cublas);
+    }
+
+    // Choosing the next token after the LM head (plan §11), per decode step of B sequences:
+    // greedy on the GPU (argmax, then copy B int32s back) vs copying B rows of FP32 logits
+    // (200 KB each) back and scanning them on the CPU; and the CPU cost of sampling.
+    // Measured with the CPU clock: these include the synchronizing copy. bytes = 0: no GB/s.
+    {
+        float* logits = dalloc<float>((size_t)32 * V);
+        int* tok = dalloc<int>(32);
+        std::vector<float> hlog((size_t)32 * V);
+        std::mt19937 rng(14);
+        std::normal_distribution<float> nd(0.f, 3.f);
+        for (auto& v : hlog) v = nd(rng);
+        if (!logits_file.empty()) {  // real logits, repeated to fill 32 rows
+            FILE* f = fopen(logits_file.c_str(), "rb");
+            if (!f) {
+                fprintf(stderr, "cannot read %s\n", logits_file.c_str());
+                return 1;
+            }
+            const size_t got = fread(hlog.data(), sizeof(float), hlog.size(), f);
+            fclose(f);
+            const size_t n_real = got / V * V;  // whole rows only
+            if (n_real == 0) {
+                fprintf(stderr, "%s: need at least one row of %d floats\n", logits_file.c_str(), V);
+                return 1;
+            }
+            for (size_t i = n_real; i < hlog.size(); ++i) hlog[i] = hlog[i % n_real];
+            CUDA_CHECK(cudaMemcpy(logits, hlog.data(), hlog.size() * 4, cudaMemcpyHostToDevice));
+        }
+        CUDA_CHECK(cudaMemcpy(logits, hlog.data(), hlog.size() * 4, cudaMemcpyHostToDevice));
+        std::vector<int> htok(32);
+        auto add_wall = [&](const std::string& k, const std::string& shape,
+                            const std::function<void()>& fn) {
+            rows.push_back({k, shape, 0.0, time_wall_us(fn)});
+        };
+        for (int B : {1, 32}) {
+            const std::string shape = "B=" + std::to_string(B);
+            add_wall("greedy: GPU argmax + copy", shape, [&] {
+                launch_argmax(logits, B, V, tok);
+                CUDA_CHECK(cudaMemcpy(htok.data(), tok, B * 4, cudaMemcpyDeviceToHost));
+            });
+            add_wall("greedy: copy logits + CPU", shape, [&] {
+                CUDA_CHECK(
+                    cudaMemcpy(hlog.data(), logits, (size_t)B * V * 4, cudaMemcpyDeviceToHost));
+                for (int b = 0; b < B; ++b) htok[b] = argmax_cpu(&hlog[(size_t)b * V], V);
+            });
+        }
+        // CPU sampling only (the logits copy above comes on top), B = 32 rows per step.
+        struct Cfg {
+            const char* name;
+            float t;
+            int k;
+            float p;
+        };
+        for (const Cfg& c :
+             {Cfg{"sample CPU T=1", 1.f, 0, 1.f}, Cfg{"sample CPU top_k=50", 1.f, 50, 1.f},
+              Cfg{"sample CPU top_p=0.9", 1.f, 0, 0.9f},
+              Cfg{"sample CPU k=50,p=0.9", 1.f, 50, 0.9f}}) {
+            SamplingParams sp;
+            sp.temperature = c.t;
+            sp.top_k = c.k;
+            sp.top_p = c.p;
+            Sampler sampler(sp);
+            add_wall(c.name, "B=32", [&] {
+                for (int b = 0; b < 32; ++b) htok[b] = sampler.sample(&hlog[(size_t)b * V], V);
+            });
+        }
+    }
+
     // ---- report ----
     double copy_gbs = rows[0].bytes / (rows[0].us * 1e3);
     printf("bench_kernels [%s] on %s (sm_%d%d, %d SMs, L2 %.1f MiB)\n", label.c_str(), prop.name,
@@ -193,7 +303,7 @@ int main(int argc, char** argv) {
            std::string(10, '-').c_str());
     for (const Row& r : rows) {
         const double gbs = r.bytes / (r.us * 1e3);
-        if (r.shape == "N=1")
+        if (r.shape == "N=1" || r.bytes == 0)
             printf("| %-26s | %-7s | %10.2f | %8s | %8s |\n", r.kernel.c_str(), r.shape.c_str(),
                    r.us, "-", "-");
         else

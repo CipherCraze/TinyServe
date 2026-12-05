@@ -6,8 +6,8 @@ plan; see [design.md](design.md) for the architecture and decisions.
 
 ## Milestones
 
-> **Overall (updated 2026-12-05):** Days 0–10 done (except the GCP quota request + background reading). **Milestones 1 and 2 reached: GPT-2 matches HF; KV-cached decoding matches recompute.** On schedule.
-> 48/48 C++ tests + 28/28 Python tests pass. **Day 10:** all elementwise kernels at copy bandwidth (LayerNorm 2.9×, residual LayerNorm 2.1× faster; `results/bench_kernels.md`). **Next: Day 11** — gather last tokens before the LM head, GPU argmax, CPU sampling (temperature/top-k/top-p).
+> **Overall (updated 2026-12-05):** Days 0–11 done (except the GCP quota request + background reading). **Milestones 1 and 2 reached: GPT-2 matches HF; KV-cached decoding matches recompute.** On schedule.
+> 63/63 C++ tests + 35/35 Python tests pass. **Day 11:** LM head on last tokens only, GPU argmax (3–34× faster), seeded temperature/top-k/top-p sampling (`results/sampling.md`). **Next: Day 12** — first profiling pass (NVTX ranges, `nsys` timeline of batch-1 decode, launches per token, baseline tok/s).
 
 | Milestone | Target day | Status |
 |---|---|---|
@@ -121,11 +121,13 @@ Days 7, 14, 21 and 28 are buffer/write-up days.
 > Also: the KV-cache/decode accuracy tests now compare against HF FP32 (within 2× PyTorch FP16's error) instead of against our own full pass, which has its own FP16 noise and made one check fail by chance after the LayerNorm change.
 
 **Day 11: LM-head optimization and sampling**
-- [ ] Gather last tokens before the LM head.
-- [ ] (Try) pad vocab to 50,304; measure.
-- [ ] `argmax_kernel`; CPU temperature/top-k/top-p sampling with per-request seeds.
+- [x] Gather last tokens before the LM head. *(`gather_rows` kernel; the LM head runs on B rows: 486 µs instead of 3,235 µs for a 512-token prompt)*
+- [x] (Try) pad vocab to 50,304; measure. *(measured in `bench_kernels`: no gain at M ≤ 32 rows, 1.27–1.35× only at M = 128–512, which the gathered LM head never uses → not adopted; `results/sampling.md`)*
+- [x] `argmax_kernel`; CPU temperature/top-k/top-p sampling with per-request seeds. *(`sampling.cu` argmax: 3× faster at B = 1, 34× at B = 32 than copying logits to the CPU. `sampler.h/.cpp`: HF order, `mt19937_64` + own uniform so results match across compilers, ties by token id; CPU-only `Sampler.*` tests added to CI, incl. pinned tokens for one seed and a brute-force check of the fast top-p)*
 
 **Done when:** seeded sampling is reproducible; greedy uses the GPU argmax.
+> **Status (2026-12-05):** ✅ done — same seed → same tokens (all 4 sampling modes, also after other generations in between); greedy `generate` uses the GPU argmax and still equals the CPU-argmax recompute reference on 10/10 prompts (and now matches HF on 10/10: p8's 0.0001 near-tie tipped the other way). 63/63 C++ + 35/35 Python tests pass (3/3 runs); sanitizers 0 errors.
+> CPU sampling cost at B = 32 (plan §11 question, real GPT-2 logits): 7–9 ms with top-k, 14–19 ms temperature only, 43–47 ms top-p only → would dominate a batched decode step; the case for GPU sampling (stretch). Fixed on the way, each measured: denormal `exp()` results (5× faster temperature sampling), recomputed weights, heap selection instead of `nth_element` (3× faster top-k). Details: `results/sampling.md`.
 
 **Day 12: First profiling pass**
 - [ ] NVTX ranges per layer and phase.

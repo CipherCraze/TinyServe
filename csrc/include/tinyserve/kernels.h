@@ -63,6 +63,17 @@ void launch_decode_attention(const half* q, const half* k_cache, const half* v_c
                              const int* seq_slot, const int* seq_len, int B, int H, int D,
                              int max_seq, cudaStream_t stream = 0);
 
+// csrc/kernels/sampling.cu (plan §9.9, Day 11): out[b] = index of the largest value in row b of
+// logits [B, V] (FP32). Exact ties go to the lowest index, like torch.argmax. out: device int32
+// [B].
+void launch_argmax(const float* logits, int B, int V, int* out, cudaStream_t stream = 0);
+
+// csrc/kernels/sampling.cu (plan §8.2, Day 11): dst[b, :] = src[idx[b], :].
+// src [*, C], dst [B, C]; idx: device int32 [B]. C must be even. Used to give the LM head only
+// each sequence's last token.
+void launch_gather_rows(const half* src, const int* idx, half* dst, int B, int C,
+                        cudaStream_t stream = 0);
+
 // csrc/kernels/bias_act.cu (plan §9.3). x: [rows, C] updated in place; b: [C]. C must be even.
 void launch_bias_add(half* x, const half* b, int rows, int C, cudaStream_t stream = 0);
 void launch_bias_gelu(half* x, const half* b, int rows, int C, cudaStream_t stream = 0);
